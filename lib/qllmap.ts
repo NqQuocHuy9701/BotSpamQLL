@@ -64,7 +64,8 @@ export interface KnownUser {
 // It FIRST tries an exact normalized full-name match (so a manually-added QLL
 // like "Nguyễn Khánh Uyên" -> @SA_Uyennk86 resolves even though the username
 // carries a trailing number the name does not). Only if no full-name matches
-// does it fall back to the derived-core rule and then username similarity. This makes /adduser
+// does it fall back to the derived-core rule, a stored namecode, and then
+// username similarity. This makes /adduser
 // authoritative: whatever name you registered maps to its username verbatim.
 export function mapQllByUser(name: string, users: KnownUser[]): QllMatch {
   const wanted = normalize(name);
@@ -85,6 +86,19 @@ export function mapQllByUser(name: string, users: KnownUser[]): QllMatch {
 
   const target = nameToCore(name);
   if (!target || !/[a-z]/.test(target)) return exact;
+
+  // A stored display name can be the QLL's namecode rather than a full name.
+  // Require the username to corroborate that code with only a numeric suffix.
+  const byNamecode = users.filter((user) => {
+    if (normalize(user.full_name) !== target) return false;
+    const core = usernameToCore(user.username);
+    return core.startsWith(target) && /^\d+$/.test(core.slice(target.length));
+  });
+  if (byNamecode.length === 1) return { kind: "found", username: byNamecode[0].username };
+  if (byNamecode.length > 1) {
+    return { kind: "ambiguous", candidates: byNamecode.map((user) => user.username) };
+  }
+
   const candidates = usernames.filter(
     (username) => jaroWinkler(target, usernameToCore(username)) > 0.95
   );
