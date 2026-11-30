@@ -22,6 +22,7 @@ import {
   buildCheckinList,
   buildHelpText,
   buildShiftReport,
+  buildVhhsAttendance,
   getCurrentShiftCheckins,
   htktCaseKey,
   loadMonitorConfig,
@@ -72,10 +73,6 @@ const LEAD: readonly string[] = [
   "Em gửi {title} nè 😊",
   "Đây ạ, {title} xem giúp em nhé 😊",
   "Của {title} đây 😊",
-];
-const CHECKOUT_REPLY: readonly string[] = [
-  "Dạ Bee chưa theo dõi được check-out ạ, {title} xem trong nhóm check-in giúp em nhé 🥺",
-  "Dạ phần check-out em chưa có dữ liệu ạ, em chỉ xem được ai đã check-in thôi ạ 🥺",
 ];
 function lead(title: string, rng: () => number = Math.random): string {
   return LEAD[pickIndex(LEAD.length, undefined, rng)].replace(/\{title\}/g, title);
@@ -230,9 +227,8 @@ export function classifyByRules(folded: string): Intent | null {
   }
   // "Đổi câu nhắc: ..." -> đăng lại với câu admin đưa.
   if (/\b(doi|sua|thay) cau\b/.test(folded)) return "nhacnhom";
+  if (/\b(check ?out|tan ca|het ca|ra ca|ve ca|con truc)\b/.test(folded)) return "checkout";
   if (ANALYTIC_RE.test(folded) && !/\b(truc|check ?in|checkin|diem danh)\b/.test(folded)) return null;
-  // Bee chưa có dữ liệu check-out: trả lời thẳng thay vì nhả danh sách check-in.
-  if (/\b(check ?out|checkout|tan ca|het ca|ve ca)\b/.test(folded)) return "checkout";
   if (/\b(bao cao|thong ke|hieu suat|kpi|xep hang)\b/.test(folded)) return "baocao";
   if (
     /\b(ton|treo)\b.*\b(qll|htkt)\b|\b(qll|htkt)\b.*\b(ton|treo)\b/.test(folded) ||
@@ -362,7 +358,7 @@ function buildSystemPrompt(title: string, context: string, notes: string[] = [])
     "- baocao: chỉ khi muốn xem NGUYÊN bảng báo cáo ca",
     "- casetreo: chỉ khi muốn xem NGUYÊN danh sách case chưa xử lý",
     "- help: hỏi Bee làm được gì",
-    "- checkout: hỏi ai đã check-out/tan ca (Bee chưa có dữ liệu này)",
+    "- checkout: hỏi ai đã check-out/tan ca hoặc ai còn trực",
     "- hentag: dặn đến ca chiều thì tag CTV ca chiều xử lý case tồn",
     "- nhacnhom: nhờ nhắn/nhắc vào nhóm QLL hoặc HTKT ngay bây giờ, hoặc nhờ gửi lại/đổi câu tin nhắc vừa gửi",
     "- daynho: admin dạy Bee một quy tắc/cách nói để nhớ lâu dài",
@@ -717,6 +713,7 @@ const FALLBACK_CAP = "Dạ hôm nay Bee hết lượt trả lời tự động r
 const HELP_TEXT = [
   "Dạ Bee làm được mấy việc này ạ:",
   '• "Ai đang trực?" — xem CTV đã check-in ca này',
+  '• "Ai còn trực?" hoặc "Ai đã check-out?" — xem trạng thái IN/OUT VHHS (admin)',
   '• "Báo cáo ca" — báo cáo hiệu suất (admin)',
   '• "Case tồn nhóm QLL/HTKT" — case chưa xử lý (admin)',
   '• "Tới ca chiều tag CTV ca chiều xử lý case tồn" — sau 13h30 Bee tự tag (admin)',
@@ -841,7 +838,7 @@ async function handleAi(
   // Nhóm A (không cần AI): lệnh bộ nhớ rõ ràng + yêu cầu nghiệp vụ khớp luật.
   let intent: Intent | null = isAdmin ? classifyMemory(question) : null;
   if (intent === null) intent = classifyByRules(folded);
-  if (recentFollowup) intent = null;
+  if (recentFollowup && intent !== "checkout") intent = null;
   // Admin: luật từ khóa chỉ dùng cho câu XEM đơn giản. Câu ra lệnh hành động
   // (nhắn/tag/hẹn) hoặc nhắc tới người/case cụ thể, đại từ ("anh ý", "case đó")
   // phải để AI hiểu theo mạch hội thoại.
@@ -1141,8 +1138,21 @@ async function respond(
       return true;
     }
     case "checkout": {
-      const pool = CHECKOUT_REPLY;
-      await sendHere(deps, message, isPrivate, pool[pickIndex(pool.length, undefined)].replace(/\{title\}/g, title));
+      if (!isAdmin) {
+        await sendHere(deps, message, isPrivate, "Dạ Bee chỉ gửi trạng thái IN/OUT cho admin ạ.");
+        return true;
+      }
+      if (!deps.checkinSupabase) {
+        await sendHere(deps, message, isPrivate, "Dạ nguồn dữ liệu IN/OUT VHHS chưa được cấu hình ạ.");
+        return true;
+      }
+      let body: string;
+      try {
+        body = await buildVhhsAttendance(deps.checkinSupabase, now);
+      } catch {
+        body = "Dạ em chưa đọc được sổ IN/OUT VHHS, anh/chị thử lại sau nhé.";
+      }
+      await sendHere(deps, message, isPrivate, body);
       return true;
     }
     case "baocao":

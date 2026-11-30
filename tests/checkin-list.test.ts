@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   buildCheckinList,
+  buildVhhsAttendance,
   getCurrentShiftCheckins,
   maybeHandleCheckinCommand,
 } from "../lib/monitor.js";
@@ -14,6 +15,36 @@ type CheckinRow = {
   team?: string;
   created_at: string | null;
 };
+
+describe("buildVhhsAttendance", () => {
+  it("uses the latest IN/OUT, carries open sessions across shifts, and reports missing IN", async () => {
+    const rows = [
+      { username: "@Return", loai: "Check in", created_at: "2026-11-01T08:02:00+00:00" },
+      { username: "carry", loai: "Check in", created_at: "2026-11-01T09:00:00+00:00" },
+      { username: "return", loai: "Check out", created_at: "2026-11-01T10:15:00+00:00" },
+      { username: "return", loai: "Check in", created_at: "2026-11-01T10:30:00+00:00" },
+      { username: "done", loai: "Check in", created_at: "2026-11-01T11:00:00+00:00" },
+      { username: "done", loai: "Check out", created_at: "2026-11-01T13:00:00+00:00" },
+      { username: "missing", loai: "Check out", created_at: "2026-11-01T13:11:00+00:00" },
+    ];
+    const query = {
+      select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(), gte: vi.fn().mockReturnThis(),
+      lte: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(),
+      then: (resolve: (value: unknown) => unknown) => resolve({ data: rows, error: null }),
+    };
+    const client = { from: vi.fn(() => query) } as unknown as SupabaseClient;
+    const result = await buildVhhsAttendance(client, new Date("2026-11-01T07:00:00Z"));
+    expect(query.eq).toHaveBeenCalledWith("team", "VHHS");
+    expect(query.in).toHaveBeenCalledWith("loai", ["Check in", "Check out"]);
+    expect(query.gte).toHaveBeenCalledWith("created_at", "2026-11-01T00:00:00+00:00");
+    expect(query.lte).toHaveBeenCalledWith("created_at", "2026-11-01T14:00:00.000Z");
+    expect(result).toContain("@return · IN 10:30");
+    expect(result).toContain("@carry · IN 09:00");
+    expect(result).toContain("@done · IN 11:00 → OUT 13:00");
+    expect(result).toContain("@missing · thiếu mốc IN · OUT 13:11");
+  });
+});
 
 // Mock client cho project checkin_logs. getCurrentShiftCheckins gọi:
 //   .from("checkin_logs").select(...).eq("team","VHHS").eq("loai","Check in")

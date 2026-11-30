@@ -141,6 +141,23 @@ const turns = (key: string, n: number, t = NOW.getTime() - 60_000) => ({
 });
 
 describe("Nhóm A: TypeScript xử lý, KHÔNG gọi Groq", () => {
+  it("trả IN/OUT VHHS từ Supabase khi admin hỏi ai đã check-out", async () => {
+    const t = setup([]);
+    const query = {
+      select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(), gte: vi.fn().mockReturnThis(),
+      lte: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(),
+      then: (resolve: (value: unknown) => unknown) => resolve({ data: [
+        { username: "ctv", loai: "Check in", created_at: "2026-11-06T08:00:00+00:00" },
+        { username: "ctv", loai: "Check out", created_at: "2026-11-06T09:30:00+00:00" },
+      ], error: null }),
+    };
+    t.deps.checkinSupabase = { from: vi.fn(() => query) };
+
+    expect(await t.run("Có bao nhiêu CTV đã check-out?")).toBe(true);
+    expect(t.sent[0].text).toContain("@ctv · IN 08:00 → OUT 09:30");
+    expect(t.f).not.toHaveBeenCalled();
+  });
   it("yêu cầu nghiệp vụ khớp luật (ai đang trực)", async () => {
     const t = setup([]);
     expect(await t.run("ai đang trực")).toBe(true);

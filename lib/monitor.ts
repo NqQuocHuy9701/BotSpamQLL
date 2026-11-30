@@ -1696,6 +1696,55 @@ export async function buildCheckinList(
   return lines.join("\n");
 }
 
+export async function buildVhhsAttendance(
+  checkinClient: SupabaseClient,
+  now: Date = new Date()
+): Promise<string> {
+  const wallTime = new Date(now.getTime() + VN_OFFSET_MS).toISOString();
+  const today = wallTime.slice(0, 10);
+  const { data, error } = await checkinClient.from("checkin_logs")
+    .select("username, loai, created_at")
+    .eq("team", "VHHS")
+    .in("loai", ["Check in", "Check out"])
+    .gte("created_at", `${today}T00:00:00+00:00`)
+    .lte("created_at", wallTime)
+    .order("created_at", { ascending: true })
+    .order("loai", { ascending: true }); // IN trước OUT nếu trùng thời điểm
+  if (error) throw new Error(error.message);
+
+  const attendance = new Map<string, { inAt?: string; outAt?: string }>();
+  for (const row of data ?? []) {
+    const username = (row.username ?? "").trim().replace(/^@/, "").toLowerCase();
+    if (!username || !row.created_at) continue;
+    const time = row.created_at.slice(11, 16);
+    const previous = attendance.get(username);
+    if (row.loai === "Check in") {
+      if (!previous?.inAt || previous.outAt) attendance.set(username, { inAt: time });
+    } else if (row.loai === "Check out") {
+      attendance.set(username, { inAt: previous?.inAt, outAt: time });
+    }
+  }
+
+  const active: string[] = [];
+  const checkedOut: string[] = [];
+  for (const [username, { inAt, outAt }] of attendance) {
+    if (!outAt) {
+      active.push(`- @${username} · IN ${inAt}`);
+    } else {
+      checkedOut.push(`- @${username} · ${inAt ? `IN ${inAt} → ` : "thiếu mốc IN · "}OUT ${outAt}`);
+    }
+  }
+  return [
+    `📋 IN/OUT VHHS ngày ${today} · ${wallTime.slice(11, 16)} (giờ VN)`,
+    "",
+    `🟢 Đang trực (${active.length})`,
+    ...(active.length ? active : ["(Chưa ghi nhận)"]),
+    "",
+    `⚪ Đã ra ca (${checkedOut.length})`,
+    ...(checkedOut.length ? checkedOut : ["(Chưa ghi nhận)"]),
+  ].join("\n");
+}
+
 // Xử lý lệnh /checkin (admin, chat riêng): liệt kê CTV đã check-in ca hiện
 // tại (từ checkin_logs) và trả về chat riêng của admin. Trả true nếu đã xử lý
 // lệnh này. checkinClient undefined -> báo tính năng chưa bật.
@@ -1706,7 +1755,7 @@ export async function maybeHandleCheckinCommand(
   adminIds: number[]
 ): Promise<boolean> {
   const text = (message.text ?? "").trim().toLowerCase();
-  if (text !== "/checkin") return false;
+  if (text !== "/checkin" && text !== "/truc" && text !== "/checkout") return false;
   // Chỉ admin trong chat riêng.
   const fromId = message.from?.id;
   if (
@@ -1723,7 +1772,14 @@ export async function maybeHandleCheckinCommand(
     );
     return true;
   }
-  const list = await buildCheckinList(checkinClient);
+  let list: string;
+  try {
+    list = text === "/checkin"
+      ? await buildCheckinList(checkinClient)
+      : await buildVhhsAttendance(checkinClient);
+  } catch {
+    list = "⚠️ Bee chưa đọc được sổ IN/OUT VHHS. Bạn thử lại sau nhé.";
+  }
   await telegram.sendMessage(message.chat.id, list);
   return true;
 }
