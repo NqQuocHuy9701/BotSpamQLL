@@ -137,13 +137,13 @@ describe("mapQllByUser — full-name match takes priority over the core rule", (
     expect(mapQllByUser("Võ Hải Yến 7", [
       { username: "YenVH77", full_name: "Võ Hải Yến" },
       { username: "HuyNQ5", full_name: "Nguyễn Quốc Huy" },
-    ])).toEqual({ kind: "found", username: "YenVH77" });
+    ])).toMatchObject({ kind: "found", username: "YenVH77", review: { method: "similarity" } });
   });
 
   it("maps Uyên using the stored display namecode and numeric username suffix", () => {
     expect(mapQllByUser("Nguyễn Khánh Uyên", [
       { username: "SA_Uyennk86", full_name: "UyênNK" },
-    ])).toEqual({ kind: "found", username: "SA_Uyennk86" });
+    ])).toEqual({ kind: "found", username: "SA_Uyennk86", review: { method: "namecode", score: 0.95 } });
   });
 
   it("keeps the row pending when the stored namecode matches multiple accounts", () => {

@@ -359,6 +359,23 @@ describe("buildGroupedAnnouncement", () => {
 });
 
 describe("buildSummary", () => {
+  it("reports approximate mappings once per QLL and preserves the confirmation prompt", () => {
+    const uyen = {
+      qll: "Nguyễn Khánh Uyên",
+      username: "SA_Uyennk86",
+      review: { method: "namecode" as const, score: 0.95 },
+    };
+    const summary = buildSummary(3, [
+      { tenHS: "A", ...uyen },
+      { tenHS: "B", ...uyen },
+      { tenHS: "C", qll: "Nguyễn Quốc Huy 5", username: "HuyNQ5" },
+    ], []);
+
+    expect(summary).toContain("Nguyễn Khánh Uyên → @SA_Uyennk86 (95%, khớp mã lưu trong hệ thống) — 2 dòng");
+    expect(summary.match(/@SA_Uyennk86/g)).toHaveLength(1);
+    expect(summary).not.toContain("@HuyNQ5");
+    expect(summary).toContain("Gõ /ok để gửi");
+  });
   it("gọn: chỉ số đã map + liệt kê QLL CHƯA map, KHÔNG liệt kê từng dòng đã map", () => {
     const summary = buildSummary(
       3,

@@ -1,6 +1,7 @@
 // Core orchestration: classify a Telegram update and run the relay flow.
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { loadConfig } from "./config.js";
+import type { MappedSummaryRow } from "./batch.js";
 import { isSensitive } from "./detector.js";
 import { buildLogRecord, buildUserRecord, displayName } from "./mapping.js";
 import { mapQllByUser } from "./qllmap.js";
@@ -652,13 +653,13 @@ async function maybeHandleQllCommands(
     }
 
     const { users: knownUsers } = await listKnownUsers(deps.supabase);
-    const mappedSummary: { tenHS: string; username: string }[] = [];
+    const mappedSummary: MappedSummaryRow[] = [];
     const stillUnmapped: string[] = [];
     const updated: MappedItem[] = allItems.map((it) => {
       if (!it.pending) return it; // dòng đã map giữ nguyên
       const match = mapQllByUser(it.qll ?? "", knownUsers);
       if (match.kind === "found") {
-        mappedSummary.push({ tenHS: it.tenHS, username: match.username });
+        mappedSummary.push({ tenHS: it.tenHS, qll: it.qll, username: match.username, review: match.review });
         return { ...it, username: match.username, pending: false };
       }
       stillUnmapped.push(it.qll ?? "");
@@ -836,7 +837,7 @@ async function maybeHandleBatch(
 
     const { users: knownUsers } = await listKnownUsers(deps.supabase);
     const items: MappedItem[] = [];
-    const mappedSummary: { tenHS: string; username: string }[] = [];
+    const mappedSummary: MappedSummaryRow[] = [];
     const unmapped: string[] = [];
     for (const row of rows) {
       const match = mapQllByUser(row.qll, knownUsers);
@@ -849,7 +850,7 @@ async function maybeHandleBatch(
       };
       if (match.kind === "found") {
         items.push({ ...base, username: match.username });
-        mappedSummary.push({ tenHS: row.tenHS, username: match.username });
+        mappedSummary.push({ tenHS: row.tenHS, qll: row.qll, username: match.username, review: match.review });
       } else {
         items.push({ ...base, username: "", pending: true });
         unmapped.push(row.qll);
@@ -894,7 +895,7 @@ async function maybeHandleBatch(
     const cauNhan = message.caption?.trim() ?? "";
 
     const items: MappedItem[] = [];
-    const mappedSummary: { tenHS: string; username: string }[] = [];
+    const mappedSummary: MappedSummaryRow[] = [];
     const unmapped: string[] = [];
 
     for (const row of rows) {
@@ -909,7 +910,7 @@ async function maybeHandleBatch(
       };
       if (match.kind === "found") {
         items.push({ ...base, username: match.username });
-        mappedSummary.push({ tenHS: row.tenHS, username: match.username });
+        mappedSummary.push({ tenHS: row.tenHS, qll: row.qll, username: match.username, review: match.review });
       } else {
         // Dòng CHƯA map: vẫn LƯU (pending) để /remap thử lại sau khi /adduser,
         // không cần gửi lại file.

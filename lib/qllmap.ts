@@ -48,8 +48,10 @@ export function usernameToCore(username: string): string {
   return normalize(stripped);
 }
 
+export type QllMappingReview = { method: "namecode" | "similarity"; score: number };
+
 export type QllMatch =
-  | { kind: "found"; username: string }
+  | { kind: "found"; username: string; review?: QllMappingReview }
   | { kind: "ambiguous"; candidates: string[] }
   | { kind: "notFound" };
 
@@ -94,16 +96,28 @@ export function mapQllByUser(name: string, users: KnownUser[]): QllMatch {
     const core = usernameToCore(user.username);
     return core.startsWith(target) && /^\d+$/.test(core.slice(target.length));
   });
-  if (byNamecode.length === 1) return { kind: "found", username: byNamecode[0].username };
+  if (byNamecode.length === 1) {
+    const { username } = byNamecode[0];
+    return {
+      kind: "found",
+      username,
+      review: { method: "namecode", score: jaroWinkler(target, usernameToCore(username)) },
+    };
+  }
   if (byNamecode.length > 1) {
     return { kind: "ambiguous", candidates: byNamecode.map((user) => user.username) };
   }
 
-  const candidates = usernames.filter(
-    (username) => jaroWinkler(target, usernameToCore(username)) > 0.95
-  );
-  if (candidates.length === 1) return { kind: "found", username: candidates[0] };
-  if (candidates.length > 1) return { kind: "ambiguous", candidates };
+  const candidates = usernames
+    .map((username) => ({ username, score: jaroWinkler(target, usernameToCore(username)) }))
+    .filter(({ score }) => score > 0.95);
+  if (candidates.length === 1) {
+    const { username, score } = candidates[0];
+    return { kind: "found", username, review: { method: "similarity", score } };
+  }
+  if (candidates.length > 1) {
+    return { kind: "ambiguous", candidates: candidates.map(({ username }) => username) };
+  }
   return exact;
 }
 

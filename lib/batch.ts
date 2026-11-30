@@ -4,6 +4,7 @@
 // job), so every function is directly unit-testable.
 
 import * as XLSX from "xlsx";
+import type { QllMappingReview } from "./qllmap.js";
 import type { BatchRow, MappedItem } from "./types.js";
 
 // Default closing line used when the admin did not supply a custom one via the
@@ -253,9 +254,16 @@ export function buildGroupedAnnouncement(
 // buildSummary(total, mapped, unmapped): the private report the admin sees
 // before confirming. Lists the mapped students ("Tên HS -> @username") and the
 // unmapped QLL names, and ends with the fixed confirmation instruction.
+export interface MappedSummaryRow {
+  tenHS: string;
+  username: string;
+  qll?: string;
+  review?: QllMappingReview;
+}
+
 export function buildSummary(
   total: number,
-  mapped: { tenHS: string; username: string }[],
+  mapped: MappedSummaryRow[],
   unmapped: string[]
 ): string {
   // Gom tên QLL chưa map trùng + đếm số HS (giữ thứ tự xuất hiện lần đầu).
@@ -268,6 +276,22 @@ export function buildSummary(
   const lines: string[] = [];
   // Tóm tắt GỌN: chỉ con số tổng + đã map; KHÔNG liệt kê từng dòng đã map.
   lines.push(`Tổng số dòng: ${total} — đã map: ${mapped.length}`);
+
+  const reviewCounts = new Map<string, number>();
+  for (const { qll, username, review } of mapped) {
+    if (!qll || !review) continue;
+    const percent = (review.score * 100).toFixed(2).replace(/\.?0+$/, "");
+    const method = review.method === "namecode" ? ", khớp mã lưu trong hệ thống" : "";
+    const line = `- ${qll} → @${username} (${percent}%${method})`;
+    reviewCounts.set(line, (reviewCounts.get(line) ?? 0) + 1);
+  }
+  if (reviewCounts.size > 0) {
+    lines.push("", "🔎 QLL đã map dưới 100% — kiểm tra trước khi gõ /ok:");
+    for (const [line, count] of reviewCounts) {
+      lines.push(`${line} — ${count} dòng`);
+    }
+    lines.push("");
+  }
 
   if (unmappedCounts.size === 0) {
     // Map hết: không cần in gì thêm, chỉ nhắc gửi.
