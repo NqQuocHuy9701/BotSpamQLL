@@ -4,7 +4,7 @@ import { loadConfig } from "./config.js";
 import { isSensitive } from "./detector.js";
 import { buildLogRecord, buildUserRecord, displayName } from "./mapping.js";
 import { mapQllByUser } from "./qllmap.js";
-import { maybeHandleAi, type AiConfig } from "./ai.js";
+import type { AiConfig } from "./ai.js";
 import { formatVnDateTime, parseOkCommand } from "./schedule.js";
 import {
   addUserManual,
@@ -162,6 +162,8 @@ export async function handleUpdate(
 // 0. Bắt sự kiện người dùng thả icon (Reaction) -> Cập nhật handled = true
   if (update.message_reaction) {
     const reactionUpdate = update.message_reaction;
+    const reactChatId = reactionUpdate.chat?.id;
+    if (reactChatId !== SPAMTEST_TARGET_CHAT_ID && reactChatId !== HTKT_GROUP_ID) return;
     const targetMessageId = reactionUpdate.message_id;
     const newReaction = reactionUpdate.new_reaction;
 
@@ -175,11 +177,7 @@ export async function handleUpdate(
       // Khóa case: QLL giữ nguyên id; HTKT lưu id âm phái sinh (scopedCaseId).
       // Nếu dùng id thô thì reaction ở HTKT không khớp dòng nào (case vẫn "tồn")
       // và còn có thể trùng nhầm một case QLL cùng số id.
-      const reactChatForKey = reactionUpdate.chat?.id;
-      const caseKey =
-        typeof reactChatForKey === "number"
-          ? scopedCaseId(reactChatForKey, targetMessageId)
-          : targetMessageId;
+      const caseKey = scopedCaseId(reactChatId, targetMessageId);
       const { data, error } = await deps.supabase
         .from("qll_tracking")
         .update({ handled: true })
@@ -197,20 +195,12 @@ export async function handleUpdate(
       // được ảnh hưởng tới việc cập nhật handled đã chạy xong. Chỉ áp cho nhóm
       // QLL (nơi có case trong qll_tracking).
       try {
-        const reactChatId = reactionUpdate.chat?.id;
-        // Ghi React cho CẢ HAI nhóm theo dõi: QLL + HTKT. Dùng scopedCaseId để
-        // khớp đúng khóa case (HTKT lưu dưới id âm phái sinh).
-        if (
-          reactChatId === SPAMTEST_TARGET_CHAT_ID ||
-          reactChatId === HTKT_GROUP_ID
-        ) {
-          await recordCtvReaction(deps.supabase, {
-            chatId: reactChatId,
-            caseMessageId: scopedCaseId(reactChatId, targetMessageId),
-            reactorUsername: reactionUpdate.user?.username,
-            checkinClient: deps.checkinSupabase,
-          });
-        }
+        await recordCtvReaction(deps.supabase, {
+          chatId: reactChatId,
+          caseMessageId: caseKey,
+          reactorUsername: reactionUpdate.user?.username,
+          checkinClient: deps.checkinSupabase,
+        });
       } catch (e) {
         console.error("Lỗi ghi React (bỏ qua, không ảnh hưởng SLA):", e);
       }
@@ -272,8 +262,9 @@ const message = update.message;
       }
       // 9. Bee AI: admin nhắn riêng bằng câu thường (không phải lệnh /). Chỉ chạy
       // khi AI được bật; các tin trên không khớp lệnh nào mới tới đây.
-      if (deps.ai && (await maybeHandleAi(message, aiDeps, SPAMTEST_ADMIN_IDS))) {
-          return;
+      if (deps.ai) {
+        const { maybeHandleAi } = await import("./ai.js");
+        if (await maybeHandleAi(message, aiDeps, SPAMTEST_ADMIN_IDS)) return;
       }
       if (!deps.relayEnabled) return;
       if (message.text && message.text.startsWith("/start")) {
@@ -285,6 +276,7 @@ const message = update.message;
   // Bee AI trong nhóm: CHỈ khi tin tag @bot. Không chặn luồng phía dưới (tin tag
   // vẫn được tracking case như thường); lỗi AI đã được nuốt trong maybeHandleAi.
   if (deps.ai) {
+    const { maybeHandleAi } = await import("./ai.js");
     await maybeHandleAi(message, aiDeps, SPAMTEST_ADMIN_IDS);
   }
 

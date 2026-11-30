@@ -5,19 +5,27 @@ const loadConfig = vi.fn();
 const handleUpdate = vi.fn();
 const createTelegramClient = vi.fn(() => ({}));
 const getClient = vi.fn(() => ({}));
+const loadAiConfig = vi.fn();
 
 vi.mock("../lib/config.js", () => ({ loadConfig }));
 vi.mock("../lib/handler.js", () => ({ handleUpdate }));
 vi.mock("../lib/telegram.js", () => ({ createTelegramClient }));
 vi.mock("../lib/supabase.js", () => ({ getClient }));
+vi.mock("../lib/ai.js", () => ({ loadAiConfig }));
 
 const { default: handler } = await import("../api/webhook.js");
+
+const messageRequest = {
+  method: "POST",
+  body: { update_id: 1, message: { chat: { id: 1, type: "private" } } },
+} as VercelRequest;
 
 function mockRes(): VercelResponse & {
   statusCode: number;
   body: unknown;
 } {
   const res = {
+    setHeader: vi.fn(),
     statusCode: 0,
     body: undefined as unknown,
     status(code: number) {
@@ -44,14 +52,20 @@ describe("api/webhook", () => {
       supabaseKey: "k",
     });
     handleUpdate.mockResolvedValue(undefined);
+    const ai = { botUsername: "test_bot" };
+    loadAiConfig.mockReturnValueOnce(ai);
 
-    const req = { body: { update_id: 1 } } as unknown as VercelRequest;
+    const req = messageRequest;
     const res = mockRes();
 
     await handler(req, res);
 
     expect(res.statusCode).toBe(200);
     expect(handleUpdate).toHaveBeenCalledTimes(1);
+    expect(handleUpdate).toHaveBeenCalledWith(
+      messageRequest.body,
+      expect.objectContaining({ ai })
+    );
   });
 
   it("returns 500 when config is missing", async () => {
@@ -59,7 +73,7 @@ describe("api/webhook", () => {
       throw new Error("Missing required environment variable: BOT_TOKEN");
     });
 
-    const req = { body: { update_id: 1 } } as unknown as VercelRequest;
+    const req = messageRequest;
     const res = mockRes();
 
     await handler(req, res);
@@ -76,11 +90,57 @@ describe("api/webhook", () => {
     });
     handleUpdate.mockRejectedValue(new Error("boom"));
 
-    const req = { body: { update_id: 1 } } as unknown as VercelRequest;
+    const req = messageRequest;
     const res = mockRes();
 
     await handler(req, res);
 
     expect(res.statusCode).toBe(200);
+  });
+
+  it("acknowledges unsupported updates without initializing runtime dependencies", async () => {
+    const req = { method: "POST", body: { update_id: 2 } } as VercelRequest;
+    const res = mockRes();
+
+    await handler(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(loadConfig).not.toHaveBeenCalled();
+    expect(getClient).not.toHaveBeenCalled();
+    expect(handleUpdate).not.toHaveBeenCalled();
+  });
+
+  it("rejects GET without initializing runtime dependencies", async () => {
+    const res = mockRes();
+    await handler({ method: "GET" } as VercelRequest, res);
+
+    expect(res.statusCode).toBe(405);
+    expect(res.setHeader).toHaveBeenCalledWith("Allow", "POST");
+    expect(getClient).not.toHaveBeenCalled();
+  });
+
+  it("passes a reaction through with the check-in client and skips AI configuration", async () => {
+    loadConfig.mockReturnValue({
+      botToken: "t",
+      supabaseUrl: "u",
+      supabaseKey: "k",
+      checkinSupabaseUrl: "checkin-url",
+      checkinSupabaseKey: "checkin-key",
+    });
+    handleUpdate.mockResolvedValue(undefined);
+    const update = {
+      update_id: 3,
+      message_reaction: { chat: { id: -1002458492731 }, message_id: 9 },
+    };
+    const res = mockRes();
+    await handler({ method: "POST", body: JSON.stringify(update) } as VercelRequest, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(getClient).toHaveBeenCalledWith("checkin-url", "checkin-key");
+    expect(loadAiConfig).not.toHaveBeenCalled();
+    expect(handleUpdate).toHaveBeenCalledWith(
+      update,
+      expect.objectContaining({ checkinSupabase: expect.any(Object), ai: undefined })
+    );
   });
 });
