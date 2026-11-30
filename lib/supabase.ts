@@ -465,10 +465,14 @@ export async function upsertUser(
     if (uname !== "") {
       const { data: existing, error: findErr } = await client
         .from("telegram_users_qll")
-        .select("telegram_id")
+        .select("telegram_id, chat_title")
         .ilike("username", uname)
         .limit(1);
       if (!findErr && Array.isArray(existing) && existing.length === 1) {
+        // Group activity must preserve an administrator's Excel mapping.
+        if (existing[0].chat_title === "manual" && record.chat_title !== "manual") {
+          return { ok: true };
+        }
         const { error: updErr } = await client
           .from("telegram_users_qll")
           .update({

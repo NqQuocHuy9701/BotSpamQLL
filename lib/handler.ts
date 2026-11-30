@@ -607,12 +607,19 @@ async function maybeHandleQllCommands(
     // one (so mapping-by-full-name works for the sheet's name); otherwise add a
     // fresh row. Either way there is never a duplicate row for a username.
     const existing = await findUserByUsername(deps.supabase, username);
-    await addUserManual(
+    const saved = await addUserManual(
       deps.supabase,
       username,
       fullName,
       SPAMTEST_TARGET_CHAT_ID
     );
+    if (!saved.ok) {
+      await deps.telegram.sendMessage(
+        message.chat.id,
+        "⚠️ Chưa lưu được mapping QLL. Bạn thử lại lệnh /adduser nhé."
+      );
+      return true;
+    }
     await deps.telegram.sendMessage(
       message.chat.id,
       existing.exists
