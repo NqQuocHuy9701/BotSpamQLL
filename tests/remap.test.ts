@@ -3,6 +3,7 @@ import { handleUpdate, type Deps } from "../lib/handler.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { TelegramClient } from "../lib/telegram.js";
 import type { MappedItem, TelegramUpdate } from "../lib/types.js";
+import { markBatchReviews } from "../lib/batch-review.js";
 
 const ADMIN = 6532155675; // nằm trong SPAMTEST_ADMIN_IDS
 
@@ -16,6 +17,7 @@ function makeEnv(opts: {
   let pending = opts.pending;
   const known = opts.knownUsers;
   const sendMessage = vi.fn(async () => ({ ok: true as const, messageId: 1 }));
+  const answerCallbackQuery = vi.fn(async () => {});
   const enqueued: { message_text: string }[] = [];
 
   const from = vi.fn((table: string) => {
@@ -37,12 +39,34 @@ function makeEnv(opts: {
           pending = row.items ?? [];
           return { error: null };
         },
+        update: (row: { items: MappedItem[] }) => ({
+          eq: () => ({ eq: (_column: string, revision: string) => ({
+            select: async () => {
+              if (pending?.[0]?.mappingReviewRevision !== revision) return { data: [], error: null };
+              pending = row.items;
+              return { data: [{ admin_id: ADMIN }], error: null };
+            },
+          }) }),
+        }),
         delete: () => ({ eq: async () => ({ error: null }) }),
       };
     }
     if (table === "telegram_users_qll") {
       return {
-        select: () => ({ data: known, error: null }),
+        select: () => ({
+          data: known,
+          error: null,
+          ilike: (_column: string, username: string) => ({
+            limit: async () => ({ data: known.filter((u) => u.username === username), error: null }),
+          }),
+        }),
+        update: (record: { full_name: string }) => ({
+          ilike: async (_column: string, username: string) => {
+            const user = known.find((u) => u.username === username);
+            if (user) user.full_name = record.full_name;
+            return { error: null };
+          },
+        }),
       };
     }
     if (table === "send_queue") {
@@ -57,7 +81,7 @@ function makeEnv(opts: {
   });
 
   const deps = {
-    telegram: { sendMessage } as unknown as TelegramClient,
+    telegram: { sendMessage, answerCallbackQuery } as unknown as TelegramClient,
     supabase: { from } as unknown as SupabaseClient,
     relayEnabled: false,
   } as unknown as Deps;
@@ -65,6 +89,7 @@ function makeEnv(opts: {
   return {
     deps,
     sendMessage,
+    answerCallbackQuery,
     enqueued,
     getPending: () => pending,
   };
@@ -155,6 +180,15 @@ describe("/remap", () => {
 });
 
 describe("/ok khi còn dòng chưa map", () => {
+  it("queues only one copy of an identical row and reports the duplicate", async () => {
+    const [row] = seed();
+    const env = makeEnv({ pending: [row, { ...row }], knownUsers: [] });
+    await handleUpdate(cmd("/ok"), env.deps);
+
+    expect(env.enqueued).toHaveLength(1);
+    expect(env.enqueued[0].message_text.match(/HS A/g)).toHaveLength(1);
+    expect(lastText(env.sendMessage)).toContain("Đã bỏ 1 dòng trùng toàn bộ cột");
+  });
   it("chỉ gửi dòng đã map, GIỮ dòng pending, báo bỏ qua", async () => {
     const env = makeEnv({ pending: seed(), knownUsers: [] });
     await handleUpdate(cmd("/ok"), env.deps);
@@ -166,5 +200,41 @@ describe("/ok khi còn dòng chưa map", () => {
     expect(p.length).toBe(1);
     expect(p[0].qll).toBe("Nguyễn Khánh Uyên");
     expect(lastText(env.sendMessage)).toContain("Bỏ qua 1 dòng CHƯA map");
+  });
+});
+
+describe("duyệt mapping QLL", () => {
+  function callback(data: string, from = ADMIN): TelegramUpdate {
+    return {
+      update_id: 2,
+      callback_query: {
+        id: "tap", data, from: { id: from }, message: { chat: { id: ADMIN, type: "private" } },
+      },
+    };
+  }
+
+  it("lets the admin select and remember a QLL, then rejects a stale button", async () => {
+    const pending = seed();
+    const name = pending[1].qll!;
+    markBatchReviews(pending, new Set([name]));
+    const key = pending[1].mappingReviewKey;
+    const knownUsers = [{ username: "SA_Uyennk86", full_name: "Uyên" }];
+    const env = makeEnv({ pending, knownUsers });
+
+    await handleUpdate(callback(`qr:${key}:p:0`), env.deps);
+    expect(env.sendMessage).toHaveBeenLastCalledWith(ADMIN, `Chọn tài khoản cho ${name}:`, undefined, undefined, [[
+      { text: "Uyên · @SA_Uyennk86", callback_data: `qr:${key}:s:SA_Uyennk86` },
+    ]]);
+    await handleUpdate(callback(`qr:${key}:s:SA_Uyennk86`, 999), env.deps);
+    expect(env.getPending()?.[1].pending).toBe(true);
+
+    await handleUpdate(callback(`qr:${key}:s:SA_Uyennk86`), env.deps);
+    expect(env.getPending()?.[1]).toMatchObject({ username: "SA_Uyennk86", pending: false });
+    expect(knownUsers[0].full_name).toBe(name);
+    expect(lastText(env.sendMessage)).toContain("Đã ghi nhớ");
+    expect(env.answerCallbackQuery).toHaveBeenCalledTimes(2);
+
+    await handleUpdate(callback(`qr:${key}:s:SA_Uyennk86`), env.deps);
+    expect(lastText(env.sendMessage)).toContain("hết hiệu lực");
   });
 });

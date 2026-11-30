@@ -143,4 +143,16 @@ describe("api/webhook", () => {
       expect.objectContaining({ checkinSupabase: expect.any(Object), ai: undefined })
     );
   });
+
+  it("dispatches a Telegram review callback without loading AI configuration", async () => {
+    loadConfig.mockReturnValue({ botToken: "t", supabaseUrl: "u", supabaseKey: "k" });
+    handleUpdate.mockResolvedValue(undefined);
+    const update = { update_id: 4, callback_query: { id: "tap", data: "qr:key:a" } };
+    const res = mockRes();
+    await handler({ method: "POST", body: update } as VercelRequest, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(handleUpdate).toHaveBeenCalledWith(update, expect.objectContaining({ ai: undefined }));
+    expect(loadAiConfig).not.toHaveBeenCalled();
+  });
 });

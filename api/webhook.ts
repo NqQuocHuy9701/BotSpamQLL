@@ -18,7 +18,7 @@ export default async function handler(
   }
 
   const update = parseUpdate(req.body);
-  if (!update?.message?.chat && !update?.message_reaction?.chat) {
+  if (!update?.message?.chat && !update?.message_reaction?.chat && !update?.callback_query?.id) {
     res.status(200).json({ ok: true });
     return;
   }
@@ -39,7 +39,7 @@ export default async function handler(
       import("../lib/handler.js"),
       import("../lib/supabase.js"),
       import("../lib/telegram.js"),
-      update.message_reaction ? undefined : import("../lib/ai.js"),
+      update.message ? import("../lib/ai.js") : undefined,
     ]);
 
   // Client thứ 2 trỏ sang project Supabase chứa checkin_logs (nếu đã cấu hình).

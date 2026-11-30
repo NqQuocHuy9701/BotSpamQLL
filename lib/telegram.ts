@@ -3,13 +3,17 @@
 
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 
+export type InlineKeyboard = { text: string; callback_data: string }[][];
+
 export interface TelegramClient {
   sendMessage(
     chatId: number,
     text: string,
     replyToMessageId?: number,
-    parseMode?: "HTML" | "MarkdownV2"
+    parseMode?: "HTML" | "MarkdownV2",
+    keyboard?: InlineKeyboard
   ): Promise<SendResult>;
+  answerCallbackQuery?(id: string): Promise<void>;
   deleteMessage(chatId: number, messageId: number): Promise<DeleteResult>;
   // Downloads a file by its Telegram file_id. Resolves a structured failure
   // (never throws) so the handler can report an error privately.
@@ -89,9 +93,11 @@ export function createTelegramClient(botToken: string): TelegramClient {
     chatId: number,
     text: string,
     replyToMessageId?: number,
-    parseMode?: "HTML" | "MarkdownV2"
+    parseMode?: "HTML" | "MarkdownV2",
+    keyboard?: InlineKeyboard
   ): Promise<SendResult> {
     const body: Record<string, unknown> = { chat_id: chatId, text };
+    if (keyboard) body.reply_markup = { inline_keyboard: keyboard };
     if (parseMode !== undefined) {
       body.parse_mode = parseMode;
     }
@@ -128,7 +134,8 @@ export function createTelegramClient(botToken: string): TelegramClient {
     chatId: number,
     text: string,
     replyToMessageId?: number,
-    parseMode?: "HTML" | "MarkdownV2"
+    parseMode?: "HTML" | "MarkdownV2",
+    keyboard?: InlineKeyboard
   ): Promise<SendResult> {
     try {
       const parts = splitForTelegram(text);
@@ -140,7 +147,8 @@ export function createTelegramClient(botToken: string): TelegramClient {
           chatId,
           parts[i],
           i === 0 ? replyToMessageId : undefined,
-          parseMode
+          parseMode,
+          i === parts.length - 1 ? keyboard : undefined
         );
         if (!last.ok) {
           return last; // stop on first failure
@@ -228,7 +236,20 @@ export function createTelegramClient(botToken: string): TelegramClient {
     }
   }
 
-  return { sendMessage, deleteMessage, downloadFile };
+  async function answerCallbackQuery(id: string): Promise<void> {
+    try {
+      await fetch(`${base}/answerCallbackQuery`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ callback_query_id: id }),
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      // The review can still proceed after Telegram's callback has expired.
+    }
+  }
+
+  return { sendMessage, deleteMessage, downloadFile, answerCallbackQuery };
 }
 
 // Rejects with a TimeoutError if the promise does not settle within `ms`.

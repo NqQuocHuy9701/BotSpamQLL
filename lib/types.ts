@@ -59,6 +59,14 @@ export interface TelegramUpdate {
   update_id: number;
   message?: TelegramMessage;
   message_reaction?: TelegramMessageReaction;
+  callback_query?: TelegramCallbackQuery;
+}
+
+export interface TelegramCallbackQuery {
+  id: string;
+  from: TelegramUser;
+  message?: { chat: TelegramChat };
+  data?: string;
 }
 
 // The three enumerated glossary statuses — Vietnamese strings kept exact.
@@ -81,6 +89,7 @@ export interface BatchRow {
   ngayHoc: string;
   qll: string;
   lichHoc: string;
+  sourceRowKey?: string;
 }
 
 // A ready-to-send batch item: a row whose QLL name was successfully mapped to
@@ -101,6 +110,9 @@ export interface MappedItem {
   // true = dòng CHƯA map được username (giữ lại chờ /remap). Dòng đã map không
   // set field này (hoặc false). /ok chỉ gửi dòng KHÔNG pending.
   pending?: boolean;
+  sourceRowKey?: string;
+  mappingReviewKey?: string;
+  mappingReviewRevision?: string;
 }
 
 // One row in the pending_batches table, keyed by the admin's telegram_id.

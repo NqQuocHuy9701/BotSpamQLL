@@ -4,6 +4,7 @@ import {
   buildAnnouncement,
   buildGroupedAnnouncement,
   buildSummary,
+  deduplicateBatchRows,
   groupByUsername,
   parseSheet,
   subjectHashtag,
@@ -19,6 +20,17 @@ function makeXlsx(aoa: unknown[][]): Buffer {
 }
 
 describe("parseSheet", () => {
+  it("deduplicates only when every source column matches, including extra columns", () => {
+    const first = ["HS A", "TOAN.2025.0001", "T2", "Nguyễn Hải Hà 3", "20:00", "note A"];
+    const rows = parseSheet(makeXlsx([
+      ["Tên", "Mã lớp", "Ngày học", "QLL", "Lịch học", "Ghi chú"],
+      first,
+      [...first],
+      [...first.slice(0, 5), "note B"],
+    ]), true).map((row) => ({ ...row, username: "HaNH3" }));
+
+    expect(deduplicateBatchRows(rows)).toEqual([rows[0], rows[2]]);
+  });
   it("parses the verbatim fixture rows, preserving a blank Lịch học", () => {
     // Header has a trailing space on "Tên " and an extra trailing column.
     const buf = makeXlsx([

@@ -155,6 +155,17 @@ export async function handleUpdate(
   update: TelegramUpdate,
   deps: Deps
 ): Promise<void> {
+  const callback = update.callback_query;
+  if (callback) {
+    const chat = callback.message?.chat;
+    if (callback.data?.startsWith("qr:") && chat?.type === "private" &&
+        callback.from?.id === chat.id && SPAMTEST_ADMIN_IDS.includes(chat.id)) {
+      await deps.telegram.answerCallbackQuery?.(callback.id);
+      const { handleBatchReview } = await import("./batch-review.js");
+      await handleBatchReview(callback, chat.id, SPAMTEST_TARGET_CHAT_ID, deps);
+    }
+    return;
+  }
   // 0. Bắt sự kiện người dùng thả icon (Reaction) trong nhóm QLL -> Xóa khỏi danh sách chờ SLA 5 phút
 // ==========================================
     // BƯỚC 0: XỬ LÝ SỰ KIỆN REACTION (THẢ TIM/ICON)
@@ -660,13 +671,13 @@ async function maybeHandleQllCommands(
       const match = mapQllByUser(it.qll ?? "", knownUsers);
       if (match.kind === "found") {
         mappedSummary.push({ tenHS: it.tenHS, qll: it.qll, username: match.username, review: match.review });
-        return { ...it, username: match.username, pending: false };
+        return { ...it, username: match.username, pending: false, mappingReviewKey: undefined };
       }
       stillUnmapped.push(it.qll ?? "");
       return it; // vẫn pending
     });
 
-    await savePendingBatch(deps.supabase, adminId, updated);
+    if (!(await saveBatchForReview(message.chat.id, adminId, updated, mappedSummary, stillUnmapped, deps))) return true;
     const mappedCount = allItems.filter((it) => !it.pending).length + mappedSummary.length;
     const { buildSummary } = await import("./batch.js");
     await deps.telegram.sendMessage(
@@ -723,6 +734,28 @@ async function maybeHandleQllCommands(
   }
 
   return false;
+}
+
+async function saveBatchForReview(
+  chatId: number,
+  adminId: number,
+  items: MappedItem[],
+  mapped: MappedSummaryRow[],
+  unmapped: string[],
+  deps: Deps
+): Promise<boolean> {
+  const names = new Set(unmapped.filter(Boolean));
+  for (const row of mapped) if (row.qll && row.review) names.add(row.qll);
+  const reviews = names.size || items[0]?.mappingReviewRevision
+    ? await import("./batch-review.js") : undefined;
+  reviews?.markBatchReviews(items, names);
+  const saved = await savePendingBatch(deps.supabase, adminId, items);
+  if (!saved.ok) {
+    await deps.telegram.sendMessage(chatId, "Chưa lưu được danh sách. Bạn thử lại nhé.");
+  } else {
+    await reviews?.sendBatchReviewButtons(chatId, items, deps);
+  }
+  return saved.ok;
 }
 
 async function maybeHandleBatch(
@@ -823,7 +856,7 @@ async function maybeHandleBatch(
 
     let rows: BatchRow[];
     try {
-      rows = parseSheet(download.buffer);
+      rows = parseSheet(download.buffer, true);
     } catch {
       rows = [];
     }
@@ -847,6 +880,7 @@ async function maybeHandleBatch(
         ngayHoc: row.ngayHoc,
         lichHoc: row.lichHoc,
         qll: row.qll,
+        sourceRowKey: row.sourceRowKey,
       };
       if (match.kind === "found") {
         items.push({ ...base, username: match.username });
@@ -856,7 +890,7 @@ async function maybeHandleBatch(
         unmapped.push(row.qll);
       }
     }
-    await savePendingBatch(deps.supabase, adminId, items);
+    if (!(await saveBatchForReview(message.chat.id, adminId, items, mappedSummary, unmapped, deps))) return true;
     await deps.telegram.sendMessage(
       message.chat.id,
       buildSummary(rows.length, mappedSummary, unmapped)
@@ -879,7 +913,7 @@ async function maybeHandleBatch(
     const { buildSummary, parseSheet } = await import("./batch.js");
     let rows;
     try {
-      rows = parseSheet(download.buffer);
+      rows = parseSheet(download.buffer, true);
     } catch {
       await deps.telegram.sendMessage(
         message.chat.id,
@@ -907,6 +941,7 @@ async function maybeHandleBatch(
         lichHoc: row.lichHoc,
         cauNhan: cauNhan === "" ? undefined : cauNhan,
         qll: row.qll, // lưu tên QLL gốc để /remap dùng lại
+        sourceRowKey: row.sourceRowKey,
       };
       if (match.kind === "found") {
         items.push({ ...base, username: match.username });
@@ -919,7 +954,7 @@ async function maybeHandleBatch(
       }
     }
 
-    await savePendingBatch(deps.supabase, adminId, items);
+    if (!(await saveBatchForReview(message.chat.id, adminId, items, mappedSummary, unmapped, deps))) return true;
     await deps.telegram.sendMessage(
       message.chat.id,
       buildSummary(rows.length, mappedSummary, unmapped)
@@ -950,12 +985,12 @@ async function maybeHandleBatch(
     }
 
     // Chỉ gửi dòng ĐÃ map. Dòng còn pending (chưa map) -> bỏ qua, báo rõ.
-    const items = allItems.filter((it) => !it.pending && it.username);
+    const mapped = allItems.filter((it) => !it.pending && it.username);
     const stillPending = allItems.filter((it) => it.pending);
-    if (items.length === 0) {
+    if (mapped.length === 0) {
       await deps.telegram.sendMessage(
         message.chat.id,
-        `⚠️ Chưa có dòng nào map được (còn ${stillPending.length} dòng chưa map). Dùng /adduser rồi /remap trước khi /ok.`
+        `⚠️ Chưa có dòng nào map được (còn ${stillPending.length} dòng chưa map). Dùng nút Chọn QLL hoặc /remap trước khi /ok.`
       );
       return true;
     }
@@ -970,7 +1005,9 @@ async function maybeHandleBatch(
     // QLL with students in two subjects gets one message per subject (a QLL is
     // never tagged for two subjects in one message). The username is taken from
     // the bucket's items, not the composite key.
-    const { buildGroupedAnnouncement, groupByUsername } = await import("./batch.js");
+    const { buildGroupedAnnouncement, groupByUsername, deduplicateBatchRows } = await import("./batch.js");
+    const items = deduplicateBatchRows(mapped);
+    const duplicates = mapped.length - items.length;
     const groups = groupByUsername(items);
     const rows = Array.from(groups.values()).map((students) => ({
       admin_id: adminId,
@@ -993,7 +1030,10 @@ async function maybeHandleBatch(
     // Xóa phần đã đưa vào hàng đợi; giữ lại các dòng chưa map để /remap sau. Hết pending
     // thì xóa hẳn batch.
     if (stillPending.length > 0) {
-      await savePendingBatch(deps.supabase, adminId, stillPending);
+      const { markBatchReviews, sendBatchReviewButtons } = await import("./batch-review.js");
+      markBatchReviews(stillPending, new Set(stillPending.flatMap((row) => row.qll ? [row.qll] : [])));
+      const saved = await savePendingBatch(deps.supabase, adminId, stillPending);
+      if (saved.ok) await sendBatchReviewButtons(message.chat.id, stillPending, deps);
     } else {
       await deletePendingBatch(deps.supabase, adminId);
     }
@@ -1005,9 +1045,10 @@ async function maybeHandleBatch(
             parsed.sendAfterIso
           )} (giờ VN). Bot sẽ tự gửi khi tới giờ.`
         : `✅ Đã xếp ${msgCount} tin vào hàng đợi. Bot sẽ gửi rải ~15-20s/tin, sẽ báo lại khi xong.`;
+    if (duplicates > 0) confirmation += `\n♻️ Đã bỏ ${duplicates} dòng trùng toàn bộ cột.`;
     if (stillPending.length > 0) {
       const names = Array.from(new Set(stillPending.map((it) => it.qll ?? "").filter(Boolean)));
-      confirmation += `\n\n⚠️ Bỏ qua ${stillPending.length} dòng CHƯA map (${names.join(", ")}). Nếu cần gửi: /adduser rồi /remap, sau đó /ok lại cho phần này.`;
+      confirmation += `\n\n⚠️ Bỏ qua ${stillPending.length} dòng CHƯA map (${names.join(", ")}). Chọn QLL rồi gõ /ok lại để gửi phần này.`;
     }
     await deps.telegram.sendMessage(message.chat.id, confirmation);
     return true;

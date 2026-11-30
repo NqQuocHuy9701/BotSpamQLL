@@ -3,6 +3,7 @@
 // summary report. No Telegram/Supabase I/O lives here (that is the handler's
 // job), so every function is directly unit-testable.
 
+import { createHash } from "node:crypto";
 import * as XLSX from "xlsx";
 import type { QllMappingReview } from "./qllmap.js";
 import type { BatchRow, MappedItem } from "./types.js";
@@ -32,7 +33,7 @@ function cellText(cell: unknown): string {
 // like "Tên " and to extra/unknown columns), and return one BatchRow per data
 // row. Rows whose QLL cell is blank are skipped (no name to map). lichHoc may
 // be "".
-export function parseSheet(buf: Buffer): BatchRow[] {
+export function parseSheet(buf: Buffer, trackDuplicates = false): BatchRow[] {
   const workbook = XLSX.read(buf, { type: "buffer" });
   const sheetName = workbook.SheetNames[0];
   if (!sheetName) {
@@ -86,13 +87,17 @@ export function parseSheet(buf: Buffer): BatchRow[] {
     if (qll === "") {
       continue; // no QLL name -> nothing to map
     }
-    rows.push({
+    const item: BatchRow = {
       tenHS: at(row, colTen),
       maLop: at(row, colMaLop),
       ngayHoc: at(row, colNgayHoc),
       qll,
       lichHoc: at(row, colLichHoc),
-    });
+    };
+    if (trackDuplicates) {
+      item.sourceRowKey = createHash("sha256").update(JSON.stringify(row)).digest("hex");
+    }
+    rows.push(item);
   }
   return rows;
 }
@@ -173,6 +178,18 @@ export function buildAnnouncement(item: MappedItem): string {
 // insertion-ordered Map, preserving the first-seen order of usernames AND the
 // first-seen order of students within each bucket. Used by /ok to combine all
 // students sharing one QLL into a single tagged announcement.
+export function deduplicateBatchRows(items: MappedItem[]): MappedItem[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const key = item.sourceRowKey ?? JSON.stringify([
+      item.tenHS, item.maLop, item.ngayHoc, item.lichHoc, item.qll ?? item.username,
+    ]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function groupByUsername(
   items: MappedItem[]
 ): Map<string, MappedItem[]> {
@@ -306,7 +323,7 @@ export function buildSummary(
     lines.push(count > 1 ? `- ${name} (${count} HS)` : `- ${name}`);
   }
   lines.push("");
-  lines.push("👉 Thêm username rồi gõ /remap (khỏi gửi lại file):");
+  lines.push("👉 Bấm Chọn QLL để tìm tài khoản trong bảng. Nếu tài khoản chưa có, dùng:");
   for (const name of unmappedCounts.keys()) {
     lines.push(`/adduser <username> ${name}`);
   }
