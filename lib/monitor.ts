@@ -140,15 +140,20 @@ export function getActiveCoordinator(
 }
 
 export async function loadMonitorConfig(
-  client: SupabaseClient
+  client: SupabaseClient,
+  options: { strict?: boolean } = {}
 ): Promise<ShiftCoordinatorConfig> {
-  if (!client || typeof client.from !== "function") return DEFAULT_CONFIG;
+  if (!client || typeof client.from !== "function") {
+    if (options.strict) throw new Error("monitor configuration source is unavailable");
+    return DEFAULT_CONFIG;
+  }
   try {
     const { data, error } = await client
       .from("pending_batches")
       .select("items")
       .eq("admin_id", CONFIG_ROW_ID)
       .maybeSingle();
+    if (error && options.strict) throw new Error(error.message);
     if (error || !data?.items) return DEFAULT_CONFIG;
     const raw = data.items as Partial<ShiftCoordinatorConfig>;
     return {
@@ -169,7 +174,8 @@ export async function loadMonitorConfig(
       lastShiftReportKey:
         typeof raw.lastShiftReportKey === "string" ? raw.lastShiftReportKey : undefined,
     };
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     return DEFAULT_CONFIG;
   }
 }
@@ -1129,10 +1135,14 @@ export async function recordCtvReaction(
 export async function buildShiftReport(
   supabase: SupabaseClient,
   checkinClient?: SupabaseClient,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { strict?: boolean } = {}
 ): Promise<string> {
   const { key, label } = getCurrentShiftVn(now);
   const shiftDate = getVnDateString(now);
+  if (options.strict && !checkinClient) {
+    throw new Error("check-in source is not configured for a complete shift report");
+  }
   const shiftWindow =
     key === "sang"
       ? "08:00 - 12:00"
@@ -1165,11 +1175,12 @@ export async function buildShiftReport(
   let qllCases = 0;
   let htktCases = 0;
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("qll_tracking")
       .select("message_id, content")
       .eq("shift_name", label)
       .gte("created_at", shiftStartUtcIso);
+    if (error && options.strict) throw new Error(error.message);
     const caseRows = (data as { message_id: number; content: string | null }[] | null) ?? [];
     const htktKeys = new Set<string>();
     for (const r of caseRows) {
@@ -1177,7 +1188,8 @@ export async function buildShiftReport(
       else if (r.message_id < 0) htktKeys.add(htktCaseKey(r.content ?? ""));
     }
     htktCases = htktKeys.size;
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     qllCases = 0;
     htktCases = 0;
   }
@@ -1187,8 +1199,9 @@ export async function buildShiftReport(
   let ctvShiftList: string[] = [];
   if (checkinClient) {
     try {
-      ctvShiftList = await getCurrentShiftCheckins(checkinClient, now);
-    } catch {
+      ctvShiftList = await getCurrentShiftCheckins(checkinClient, now, options);
+    } catch (error) {
+      if (options.strict) throw error;
       ctvShiftList = [];
     }
   }
@@ -1197,13 +1210,15 @@ export async function buildShiftReport(
   // Toàn bộ tương tác (reply + react) của ca+ngày.
   let rows: { ctv_username: string | null; kind: string | null; message_id: number | null }[] = [];
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("shift_interactions")
       .select("ctv_username, kind, message_id")
       .eq("shift", key)
       .eq("shift_date", shiftDate);
+    if (error && options.strict) throw new Error(error.message);
     rows = (data as typeof rows | null) ?? [];
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     rows = [];
   }
 
@@ -1584,7 +1599,8 @@ function getCheckinShiftVn(now: Date = new Date()):
 // hoặc có lỗi (fail-soft, không ném).
 export async function getCurrentShiftCheckins(
   checkinClient: SupabaseClient,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { strict?: boolean } = {}
 ): Promise<string[]> {
   const shift = getCheckinShiftVn(now);
   if (!shift) return []; // ngoài giờ ca (trước 8h) -> không có ca nào
@@ -1609,7 +1625,7 @@ export async function getCurrentShiftCheckins(
 
   let rows: { username: string | null }[] = [];
   try {
-    const { data } = await checkinClient
+    const { data, error } = await checkinClient
       .from("checkin_logs")
       .select("username, created_at")
       .eq("team", "VHHS")
@@ -1617,8 +1633,10 @@ export async function getCurrentShiftCheckins(
       .gte("created_at", startIso)
       .lt("created_at", endIso)
       .order("created_at", { ascending: false });
+    if (error && options.strict) throw new Error(error.message);
     rows = (data as { username: string | null }[] | null) ?? [];
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     rows = [];
   }
 
@@ -1654,14 +1672,15 @@ async function isCtvOfCurrentCheckinShift(
 // Dựng text danh sách CTV đã check-in thực tế cho ca hiện tại.
 export async function buildCheckinList(
   checkinClient: SupabaseClient,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { strict?: boolean } = {}
 ): Promise<string> {
   const shift = getCheckinShiftVn(now);
   const today = getVnDateString(now);
   if (!shift) {
     return `⏰ Ngoài giờ ca (ca sáng bắt đầu từ 08:00). Chưa có ca nào đang diễn ra.`;
   }
-  const list = await getCurrentShiftCheckins(checkinClient, now);
+  const list = await getCurrentShiftCheckins(checkinClient, now, options);
 
   const lines: string[] = [];
   lines.push(`📋 CTV đã check-in ca [${shift.label.toUpperCase()}] hôm nay (${today}):`);

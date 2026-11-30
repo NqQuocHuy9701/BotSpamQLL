@@ -150,6 +150,27 @@ describe("getCurrentShiftCheckins", () => {
     const out = await getCurrentShiftCheckins(client, NOW_TOI);
     expect(out).toEqual(["op_huynq5"]);
   });
+
+  it("giữ fail-soft cũ mặc định, nhưng strict mode không báo danh sách rỗng khi API lỗi", async () => {
+    const builder: any = {
+      select: () => builder,
+      eq: () => builder,
+      gte: () => builder,
+      lt: () => builder,
+      order: () => builder,
+      then: (resolve: (value: unknown) => unknown) =>
+        resolve({ data: null, error: { message: "checkin service unavailable" } }),
+    };
+    const client = { from: () => builder } as unknown as SupabaseClient;
+
+    await expect(getCurrentShiftCheckins(client, NOW_TOI)).resolves.toEqual([]);
+    await expect(getCurrentShiftCheckins(client, NOW_TOI, { strict: true })).rejects.toThrow(
+      "checkin service unavailable"
+    );
+    await expect(buildCheckinList(client, NOW_TOI, { strict: true })).rejects.toThrow(
+      "checkin service unavailable"
+    );
+  });
 });
 
 describe("buildCheckinList", () => {
