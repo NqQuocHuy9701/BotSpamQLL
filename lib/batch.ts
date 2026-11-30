@@ -281,7 +281,8 @@ export interface MappedSummaryRow {
 export function buildSummary(
   total: number,
   mapped: MappedSummaryRow[],
-  unmapped: string[]
+  unmapped: string[],
+  mappedItems?: MappedItem[]
 ): string {
   // Gom tên QLL chưa map trùng + đếm số HS (giữ thứ tự xuất hiện lần đầu).
   const unmappedCounts = new Map<string, number>();
@@ -293,6 +294,14 @@ export function buildSummary(
   const lines: string[] = [];
   // Tóm tắt GỌN: chỉ con số tổng + đã map; KHÔNG liệt kê từng dòng đã map.
   lines.push(`Tổng số dòng: ${total} — đã map: ${mapped.length}`);
+  if (mappedItems) {
+    const ready = mappedItems.filter((item) => !item.pending && item.username);
+    const unique = deduplicateBatchRows(ready).length;
+    const duplicates = ready.length - unique;
+    if (duplicates > 0) {
+      lines.push(`♻️ Trùng toàn bộ cột: ${duplicates} dòng. /ok sẽ chỉ xếp ${unique} dòng học sinh vào hàng đợi.`);
+    }
+  }
 
   const reviewCounts = new Map<string, number>();
   for (const { qll, username, review } of mapped) {

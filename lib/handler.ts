@@ -682,7 +682,7 @@ async function maybeHandleQllCommands(
     const { buildSummary } = await import("./batch.js");
     await deps.telegram.sendMessage(
       message.chat.id,
-      buildSummary(allItems.length, mappedSummary, stillUnmapped) +
+      buildSummary(allItems.length, mappedSummary, stillUnmapped, updated) +
         `\n\n(Map lại: +${mappedSummary.length} dòng. Tổng đã map: ${mappedCount}/${allItems.length}.)`
     );
     return true;
@@ -893,7 +893,7 @@ async function maybeHandleBatch(
     if (!(await saveBatchForReview(message.chat.id, adminId, items, mappedSummary, unmapped, deps))) return true;
     await deps.telegram.sendMessage(
       message.chat.id,
-      buildSummary(rows.length, mappedSummary, unmapped)
+      buildSummary(rows.length, mappedSummary, unmapped, items)
     );
     return true;
   }
@@ -957,7 +957,7 @@ async function maybeHandleBatch(
     if (!(await saveBatchForReview(message.chat.id, adminId, items, mappedSummary, unmapped, deps))) return true;
     await deps.telegram.sendMessage(
       message.chat.id,
-      buildSummary(rows.length, mappedSummary, unmapped)
+      buildSummary(rows.length, mappedSummary, unmapped, items)
     );
     return true;
   }

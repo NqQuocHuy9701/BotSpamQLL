@@ -30,6 +30,9 @@ describe("parseSheet", () => {
     ]), true).map((row) => ({ ...row, username: "HaNH3" }));
 
     expect(deduplicateBatchRows(rows)).toEqual([rows[0], rows[2]]);
+    expect(buildSummary(rows.length, rows, [], rows)).toContain(
+      "Trùng toàn bộ cột: 1 dòng. /ok sẽ chỉ xếp 2 dòng học sinh vào hàng đợi."
+    );
   });
   it("parses the verbatim fixture rows, preserving a blank Lịch học", () => {
     // Header has a trailing space on "Tên " and an extra trailing column.
