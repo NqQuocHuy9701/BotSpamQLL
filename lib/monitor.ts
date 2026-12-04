@@ -140,15 +140,20 @@ export function getActiveCoordinator(
 }
 
 export async function loadMonitorConfig(
-  client: SupabaseClient
+  client: SupabaseClient,
+  options: { strict?: boolean } = {}
 ): Promise<ShiftCoordinatorConfig> {
-  if (!client || typeof client.from !== "function") return DEFAULT_CONFIG;
+  if (!client || typeof client.from !== "function") {
+    if (options.strict) throw new Error("monitor configuration source is unavailable");
+    return DEFAULT_CONFIG;
+  }
   try {
     const { data, error } = await client
       .from("pending_batches")
       .select("items")
       .eq("admin_id", CONFIG_ROW_ID)
       .maybeSingle();
+    if (error && options.strict) throw new Error(error.message);
     if (error || !data?.items) return DEFAULT_CONFIG;
     const raw = data.items as Partial<ShiftCoordinatorConfig>;
     return {
@@ -169,7 +174,8 @@ export async function loadMonitorConfig(
       lastShiftReportKey:
         typeof raw.lastShiftReportKey === "string" ? raw.lastShiftReportKey : undefined,
     };
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     return DEFAULT_CONFIG;
   }
 }
@@ -851,19 +857,16 @@ export async function checkUnansweredMessages(
 
   if (error || !expiredCases || expiredCases.length === 0) return;
 
-  const config = await loadMonitorConfig(supabase);
-  const titles = config.userTitles || {};
-
   // Danh sách CTV ca hiện tại = CHECK-IN THỰC TẾ (bỏ danh sách import tay
   // ctvSang/chieu/toi). Rỗng -> KHÔNG tag ai (giữ case lại, không đánh dấu).
-  let currentShiftCtv: string[] = [];
-  if (checkinClient) {
-    try {
-      currentShiftCtv = await getCurrentShiftCheckins(checkinClient, new Date(nowMs));
-    } catch {
-      currentShiftCtv = [];
-    }
-  }
+  const [config, checkedInCtv] = await Promise.all([
+    loadMonitorConfig(supabase),
+    checkinClient
+      ? getCurrentShiftCheckins(checkinClient, new Date(nowMs)).catch(() => [])
+      : [],
+  ]);
+  const titles = config.userTitles || {};
+  let currentShiftCtv = checkedInCtv;
 
   // Loại trừ CTV trong danh sách /slaoff của HÔM NAY (CTV trực nhóm khác).
   const today = getVnDateString(new Date(nowMs));
@@ -1132,10 +1135,14 @@ export async function recordCtvReaction(
 export async function buildShiftReport(
   supabase: SupabaseClient,
   checkinClient?: SupabaseClient,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { strict?: boolean } = {}
 ): Promise<string> {
   const { key, label } = getCurrentShiftVn(now);
   const shiftDate = getVnDateString(now);
+  if (options.strict && !checkinClient) {
+    throw new Error("check-in source is not configured for a complete shift report");
+  }
   const shiftWindow =
     key === "sang"
       ? "08:00 - 12:00"
@@ -1168,11 +1175,12 @@ export async function buildShiftReport(
   let qllCases = 0;
   let htktCases = 0;
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("qll_tracking")
       .select("message_id, content")
       .eq("shift_name", label)
       .gte("created_at", shiftStartUtcIso);
+    if (error && options.strict) throw new Error(error.message);
     const caseRows = (data as { message_id: number; content: string | null }[] | null) ?? [];
     const htktKeys = new Set<string>();
     for (const r of caseRows) {
@@ -1180,7 +1188,8 @@ export async function buildShiftReport(
       else if (r.message_id < 0) htktKeys.add(htktCaseKey(r.content ?? ""));
     }
     htktCases = htktKeys.size;
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     qllCases = 0;
     htktCases = 0;
   }
@@ -1190,8 +1199,9 @@ export async function buildShiftReport(
   let ctvShiftList: string[] = [];
   if (checkinClient) {
     try {
-      ctvShiftList = await getCurrentShiftCheckins(checkinClient, now);
-    } catch {
+      ctvShiftList = await getCurrentShiftCheckins(checkinClient, now, options);
+    } catch (error) {
+      if (options.strict) throw error;
       ctvShiftList = [];
     }
   }
@@ -1200,13 +1210,15 @@ export async function buildShiftReport(
   // Toàn bộ tương tác (reply + react) của ca+ngày.
   let rows: { ctv_username: string | null; kind: string | null; message_id: number | null }[] = [];
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("shift_interactions")
       .select("ctv_username, kind, message_id")
       .eq("shift", key)
       .eq("shift_date", shiftDate);
+    if (error && options.strict) throw new Error(error.message);
     rows = (data as typeof rows | null) ?? [];
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     rows = [];
   }
 
@@ -1587,7 +1599,8 @@ function getCheckinShiftVn(now: Date = new Date()):
 // hoặc có lỗi (fail-soft, không ném).
 export async function getCurrentShiftCheckins(
   checkinClient: SupabaseClient,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { strict?: boolean } = {}
 ): Promise<string[]> {
   const shift = getCheckinShiftVn(now);
   if (!shift) return []; // ngoài giờ ca (trước 8h) -> không có ca nào
@@ -1612,7 +1625,7 @@ export async function getCurrentShiftCheckins(
 
   let rows: { username: string | null }[] = [];
   try {
-    const { data } = await checkinClient
+    const { data, error } = await checkinClient
       .from("checkin_logs")
       .select("username, created_at")
       .eq("team", "VHHS")
@@ -1620,8 +1633,10 @@ export async function getCurrentShiftCheckins(
       .gte("created_at", startIso)
       .lt("created_at", endIso)
       .order("created_at", { ascending: false });
+    if (error && options.strict) throw new Error(error.message);
     rows = (data as { username: string | null }[] | null) ?? [];
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     rows = [];
   }
 
@@ -1657,14 +1672,15 @@ async function isCtvOfCurrentCheckinShift(
 // Dựng text danh sách CTV đã check-in thực tế cho ca hiện tại.
 export async function buildCheckinList(
   checkinClient: SupabaseClient,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { strict?: boolean } = {}
 ): Promise<string> {
   const shift = getCheckinShiftVn(now);
   const today = getVnDateString(now);
   if (!shift) {
     return `⏰ Ngoài giờ ca (ca sáng bắt đầu từ 08:00). Chưa có ca nào đang diễn ra.`;
   }
-  const list = await getCurrentShiftCheckins(checkinClient, now);
+  const list = await getCurrentShiftCheckins(checkinClient, now, options);
 
   const lines: string[] = [];
   lines.push(`📋 CTV đã check-in ca [${shift.label.toUpperCase()}] hôm nay (${today}):`);
@@ -1680,6 +1696,55 @@ export async function buildCheckinList(
   return lines.join("\n");
 }
 
+export async function buildVhhsAttendance(
+  checkinClient: SupabaseClient,
+  now: Date = new Date()
+): Promise<string> {
+  const wallTime = new Date(now.getTime() + VN_OFFSET_MS).toISOString();
+  const today = wallTime.slice(0, 10);
+  const { data, error } = await checkinClient.from("checkin_logs")
+    .select("username, loai, created_at")
+    .eq("team", "VHHS")
+    .in("loai", ["Check in", "Check out"])
+    .gte("created_at", `${today}T00:00:00+00:00`)
+    .lte("created_at", wallTime)
+    .order("created_at", { ascending: true })
+    .order("loai", { ascending: true }); // IN trước OUT nếu trùng thời điểm
+  if (error) throw new Error(error.message);
+
+  const attendance = new Map<string, { inAt?: string; outAt?: string }>();
+  for (const row of data ?? []) {
+    const username = (row.username ?? "").trim().replace(/^@/, "").toLowerCase();
+    if (!username || !row.created_at) continue;
+    const time = row.created_at.slice(11, 16);
+    const previous = attendance.get(username);
+    if (row.loai === "Check in") {
+      if (!previous?.inAt || previous.outAt) attendance.set(username, { inAt: time });
+    } else if (row.loai === "Check out") {
+      attendance.set(username, { inAt: previous?.inAt, outAt: time });
+    }
+  }
+
+  const active: string[] = [];
+  const checkedOut: string[] = [];
+  for (const [username, { inAt, outAt }] of attendance) {
+    if (!outAt) {
+      active.push(`- @${username} · IN ${inAt}`);
+    } else {
+      checkedOut.push(`- @${username} · ${inAt ? `IN ${inAt} → ` : "thiếu mốc IN · "}OUT ${outAt}`);
+    }
+  }
+  return [
+    `📋 IN/OUT VHHS ngày ${today} · ${wallTime.slice(11, 16)} (giờ VN)`,
+    "",
+    `🟢 Đang trực (${active.length})`,
+    ...(active.length ? active : ["(Chưa ghi nhận)"]),
+    "",
+    `⚪ Đã ra ca (${checkedOut.length})`,
+    ...(checkedOut.length ? checkedOut : ["(Chưa ghi nhận)"]),
+  ].join("\n");
+}
+
 // Xử lý lệnh /checkin (admin, chat riêng): liệt kê CTV đã check-in ca hiện
 // tại (từ checkin_logs) và trả về chat riêng của admin. Trả true nếu đã xử lý
 // lệnh này. checkinClient undefined -> báo tính năng chưa bật.
@@ -1690,7 +1755,7 @@ export async function maybeHandleCheckinCommand(
   adminIds: number[]
 ): Promise<boolean> {
   const text = (message.text ?? "").trim().toLowerCase();
-  if (text !== "/checkin") return false;
+  if (text !== "/checkin" && text !== "/truc" && text !== "/checkout") return false;
   // Chỉ admin trong chat riêng.
   const fromId = message.from?.id;
   if (
@@ -1707,7 +1772,14 @@ export async function maybeHandleCheckinCommand(
     );
     return true;
   }
-  const list = await buildCheckinList(checkinClient);
+  let list: string;
+  try {
+    list = text === "/checkin"
+      ? await buildCheckinList(checkinClient)
+      : await buildVhhsAttendance(checkinClient);
+  } catch {
+    list = "⚠️ Bee chưa đọc được sổ IN/OUT VHHS. Bạn thử lại sau nhé.";
+  }
   await telegram.sendMessage(message.chat.id, list);
   return true;
 }

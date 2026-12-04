@@ -22,6 +22,7 @@ import {
   buildCheckinList,
   buildHelpText,
   buildShiftReport,
+  buildVhhsAttendance,
   getCurrentShiftCheckins,
   htktCaseKey,
   loadMonitorConfig,
@@ -72,10 +73,6 @@ const LEAD: readonly string[] = [
   "Em gửi {title} nè 😊",
   "Đây ạ, {title} xem giúp em nhé 😊",
   "Của {title} đây 😊",
-];
-const CHECKOUT_REPLY: readonly string[] = [
-  "Dạ Bee chưa theo dõi được check-out ạ, {title} xem trong nhóm check-in giúp em nhé 🥺",
-  "Dạ phần check-out em chưa có dữ liệu ạ, em chỉ xem được ai đã check-in thôi ạ 🥺",
 ];
 function lead(title: string, rng: () => number = Math.random): string {
   return LEAD[pickIndex(LEAD.length, undefined, rng)].replace(/\{title\}/g, title);
@@ -230,9 +227,8 @@ export function classifyByRules(folded: string): Intent | null {
   }
   // "Đổi câu nhắc: ..." -> đăng lại với câu admin đưa.
   if (/\b(doi|sua|thay) cau\b/.test(folded)) return "nhacnhom";
+  if (/\b(check ?out|tan ca|het ca|ra ca|ve ca|con truc)\b/.test(folded)) return "checkout";
   if (ANALYTIC_RE.test(folded) && !/\b(truc|check ?in|checkin|diem danh)\b/.test(folded)) return null;
-  // Bee chưa có dữ liệu check-out: trả lời thẳng thay vì nhả danh sách check-in.
-  if (/\b(check ?out|checkout|tan ca|het ca|ve ca)\b/.test(folded)) return "checkout";
   if (/\b(bao cao|thong ke|hieu suat|kpi|xep hang)\b/.test(folded)) return "baocao";
   if (
     /\b(ton|treo)\b.*\b(qll|htkt)\b|\b(qll|htkt)\b.*\b(ton|treo)\b/.test(folded) ||
@@ -362,7 +358,7 @@ function buildSystemPrompt(title: string, context: string, notes: string[] = [])
     "- baocao: chỉ khi muốn xem NGUYÊN bảng báo cáo ca",
     "- casetreo: chỉ khi muốn xem NGUYÊN danh sách case chưa xử lý",
     "- help: hỏi Bee làm được gì",
-    "- checkout: hỏi ai đã check-out/tan ca (Bee chưa có dữ liệu này)",
+    "- checkout: hỏi ai đã check-out/tan ca hoặc ai còn trực",
     "- hentag: dặn đến ca chiều thì tag CTV ca chiều xử lý case tồn",
     "- nhacnhom: nhờ nhắn/nhắc vào nhóm QLL hoặc HTKT ngay bây giờ, hoặc nhờ gửi lại/đổi câu tin nhắc vừa gửi",
     "- daynho: admin dạy Bee một quy tắc/cách nói để nhớ lâu dài",
@@ -633,7 +629,11 @@ async function pendingHtkt(supabase: SupabaseClient, sinceIso: string): Promise<
 
 // Số liệu case CẢ NGÀY theo từng nhóm (không link) để AI đọc và trả lời bằng lời:
 // tổng, đã xử lý (có tim/reply), còn tồn + vài mã tồn đầu tiên.
-export async function buildDayCaseStats(supabase: SupabaseClient, now: Date): Promise<string> {
+export async function buildDayCaseStats(
+  supabase: SupabaseClient,
+  now: Date,
+  options: { evidence?: boolean } = {}
+): Promise<string> {
   const { data, error } = await supabase
     .from("qll_tracking")
     .select("message_id, handled, content")
@@ -641,29 +641,35 @@ export async function buildDayCaseStats(supabase: SupabaseClient, now: Date): Pr
     .limit(1500);
   if (error) throw new Error(error.message);
   const rows = (data as { message_id: number; handled: boolean; content: string | null }[] | null) ?? [];
+  // Evidence mode must not present a partial count as a complete daily total.
+  if (options.evidence && rows.length >= 1500) throw new Error("daily case result reached the 1500-row safety limit");
 
   const qll = rows.filter((r) => r.message_id > 0);
   const qllPending = qll.filter((r) => !r.handled);
 
-  const groups = new Map<string, { done: boolean; content: string | null }>();
+  const groups = new Map<string, { done: boolean; content: string | null; scopedId: number }>();
   for (const r of rows) {
     if (r.message_id >= 0) continue;
     const k = htktCaseKey(r.content ?? "");
     const g = groups.get(k);
-    if (!g) groups.set(k, { done: r.handled, content: r.content });
+    if (!g) groups.set(k, { done: r.handled, content: r.content, scopedId: r.message_id });
     else if (r.handled) g.done = true;
   }
   const htktAll = [...groups.values()];
   const htktPending = htktAll.filter((g) => !g.done);
 
-  const lst = (items: (string | null)[]) =>
-    items.slice(0, 8).map((c) => `- ${snip(c)}`).join("\n");
+  const lst = (items: { content: string | null; scopedId: number }[]) =>
+    items.slice(0, 8).map((item) => {
+      if (!options.evidence) return `- ${snip(item.content)}`;
+      const { group, link } = caseLink(item.scopedId);
+      return `- [${group}] ${snip(item.content)}\n  ${link}`;
+    }).join("\n");
   return [
     "SỐ LIỆU CASE HÔM NAY (từ đầu ngày, mỗi nhóm một dòng tổng):",
     `QLL: tổng ${qll.length}, đã xử lý ${qll.length - qllPending.length}, còn tồn ${qllPending.length}`,
-    qllPending.length ? lst(qllPending.map((r) => r.content)) : "",
+    qllPending.length ? lst(qllPending.map((r) => ({ content: r.content, scopedId: r.message_id }))) : "",
     `HTKT (đã gộp theo mã lớp): tổng ${htktAll.length}, đã xử lý ${htktAll.length - htktPending.length}, còn tồn ${htktPending.length}`,
-    htktPending.length ? lst(htktPending.map((g) => g.content)) : "",
+    htktPending.length ? lst(htktPending.map((g) => ({ content: g.content, scopedId: g.scopedId }))) : "",
   ]
     .filter((l) => l !== "")
     .join("\n");
@@ -707,6 +713,7 @@ const FALLBACK_CAP = "Dạ hôm nay Bee hết lượt trả lời tự động r
 const HELP_TEXT = [
   "Dạ Bee làm được mấy việc này ạ:",
   '• "Ai đang trực?" — xem CTV đã check-in ca này',
+  '• "Ai còn trực?" hoặc "Ai đã check-out?" — xem trạng thái IN/OUT VHHS (admin)',
   '• "Báo cáo ca" — báo cáo hiệu suất (admin)',
   '• "Case tồn nhóm QLL/HTKT" — case chưa xử lý (admin)',
   '• "Tới ca chiều tag CTV ca chiều xử lý case tồn" — sau 13h30 Bee tự tag (admin)',
@@ -831,7 +838,7 @@ async function handleAi(
   // Nhóm A (không cần AI): lệnh bộ nhớ rõ ràng + yêu cầu nghiệp vụ khớp luật.
   let intent: Intent | null = isAdmin ? classifyMemory(question) : null;
   if (intent === null) intent = classifyByRules(folded);
-  if (recentFollowup) intent = null;
+  if (recentFollowup && intent !== "checkout") intent = null;
   // Admin: luật từ khóa chỉ dùng cho câu XEM đơn giản. Câu ra lệnh hành động
   // (nhắn/tag/hẹn) hoặc nhắc tới người/case cụ thể, đại từ ("anh ý", "case đó")
   // phải để AI hiểu theo mạch hội thoại.
@@ -979,10 +986,23 @@ async function respond(
 
   switch (intent) {
     case "checkin": {
-      const body = deps.checkinSupabase
-        ? await buildCheckinList(deps.checkinSupabase, now)
-        : "Dạ chức năng check-in chưa được cấu hình ạ 🥺";
-      await sendHere(deps, message, isPrivate, deps.checkinSupabase ? `${lead(title)}\n\n${body}` : body);
+      if (!deps.checkinSupabase) {
+        await sendHere(deps, message, isPrivate, `Dạ chức năng check-in chưa được cấu hình ạ 🥺\n🕒 Kiểm tra lúc ${vnClock(now)} (giờ Việt Nam).`);
+        return true;
+      }
+      let body: string;
+      try {
+        body = dataEvidenceEnabled()
+          ? await buildCheckinList(deps.checkinSupabase, now, { strict: true })
+          : await buildCheckinList(deps.checkinSupabase, now);
+      } catch {
+        await sendHere(deps, message, isPrivate, `Em chưa truy cập được sổ check-in nên chưa thể xác nhận danh sách ạ.\n🕒 Kiểm tra lúc ${vnClock(now)} (giờ Việt Nam).`);
+        return true;
+      }
+      const evidence = dataEvidenceEnabled()
+        ? formatDataEvidence(["lịch ca Bee và sổ check-in theo ca (checkin_logs, nếu đang trong ca)"], new Set(), now)
+        : "";
+      await sendHere(deps, message, isPrivate, [lead(title), body, evidence].filter(Boolean).join("\n\n"));
       return true;
     }
     case "nhacnhom": {
@@ -1118,8 +1138,21 @@ async function respond(
       return true;
     }
     case "checkout": {
-      const pool = CHECKOUT_REPLY;
-      await sendHere(deps, message, isPrivate, pool[pickIndex(pool.length, undefined)].replace(/\{title\}/g, title));
+      if (!isAdmin) {
+        await sendHere(deps, message, isPrivate, "Dạ Bee chỉ gửi trạng thái IN/OUT cho admin ạ.");
+        return true;
+      }
+      if (!deps.checkinSupabase) {
+        await sendHere(deps, message, isPrivate, "Dạ nguồn dữ liệu IN/OUT VHHS chưa được cấu hình ạ.");
+        return true;
+      }
+      let body: string;
+      try {
+        body = await buildVhhsAttendance(deps.checkinSupabase, now);
+      } catch {
+        body = "Dạ em chưa đọc được sổ IN/OUT VHHS, anh/chị thử lại sau nhé.";
+      }
+      await sendHere(deps, message, isPrivate, body);
       return true;
     }
     case "baocao":
@@ -1128,15 +1161,35 @@ async function respond(
       const scope = detectScope(foldVi(question));
       const where = scope === "all" ? "cả 2 nhóm QLL và HTKT" : `nhóm ${scope.toUpperCase()}`;
       const intro = html ? lead(title) : `Dạ em check ${where} rồi, ${title} xem case tồn nhé 😊`;
-      const body = html
-        ? await buildShiftReport(deps.supabase, deps.checkinSupabase, now)
-        : await buildPendingCases(deps.supabase, now, detectScope(foldVi(question)));
+      let body: string;
+      if (html) {
+        try {
+          body = dataEvidenceEnabled()
+            ? await buildShiftReport(deps.supabase, deps.checkinSupabase, now, { strict: true })
+            : await buildShiftReport(deps.supabase, deps.checkinSupabase, now);
+        } catch {
+          await sendHere(deps, message, isPrivate, `Em chưa truy cập đủ dữ liệu của báo cáo ca nên chưa thể xác nhận số liệu ạ.\n🕒 Kiểm tra lúc ${vnClock(now)} (giờ Việt Nam).`);
+          return true;
+        }
+      } else {
+        body = await buildPendingCases(deps.supabase, now, scope);
+      }
+      const links = new Set(dataEvidenceEnabled() ? body.match(/https:\/\/t\.me\/c\/[\w-]+\/\d+/g) ?? [] : []);
+      const sources = html
+        ? [
+            "sổ case (qll_tracking)",
+            "sổ tương tác ca (shift_interactions)",
+            ...(deps.checkinSupabase ? ["sổ check-in theo ca (checkin_logs)"] : []),
+          ]
+        : ["sổ case tồn trong ngày (qll_tracking)"];
+      const evidence = dataEvidenceEnabled() ? formatDataEvidence(sources, links, now) : "";
+      const content = evidence ? `${intro}\n\n${body}\n\n${evidence}` : `${intro}\n\n${body}`;
       if (isPrivate) {
-        await sendHere(deps, message, true, `${intro}\n\n${body}`, html);
+        await sendHere(deps, message, true, content, html);
         return true;
       }
       // Trong nhóm: tag thì trả lời thẳng trong nhóm (reply vào tin hỏi).
-      await sendHere(deps, message, false, `${intro}\n\n${body}`, html);
+      await sendHere(deps, message, false, content, html);
       return true;
     }
     case "help": {
@@ -1367,7 +1420,11 @@ export async function runHandoff(
 }
 
 // Mô tả lịch hôm nay cho AI đọc (để hỏi "Bee đã tag chưa").
-export async function describeHandoff(supabase: SupabaseClient, now: Date): Promise<string> {
+export async function describeHandoff(
+  supabase: SupabaseClient,
+  now: Date,
+  options: { strict?: boolean } = {}
+): Promise<string> {
   try {
     const h = await readHandoff(supabase, vnDay(now));
     if (!h) return "";
@@ -1376,7 +1433,8 @@ export async function describeHandoff(supabase: SupabaseClient, now: Date): Prom
     }
     if (h.status === "expired") return "Lịch tag CTV ca chiều hôm nay đã hết hạn, chưa tag được.";
     return "Đã có lịch tag CTV ca chiều xử lý case tồn, đang chờ sau 13h30.";
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     return "";
   }
 }
@@ -1874,6 +1932,94 @@ const AGENT_TOOLS = [
 ];
 const AGENT_TOOL_NAMES = new Set(AGENT_TOOLS.map((item) => item.function.name));
 const GATED_ACTION_TOOL_NAMES = new Set(["gui_tin_nhom", "nhan_nhom", "tag_ctv", "hen_tag_ca_chieu"]);
+const READ_ONLY_TOOL_SOURCES: Readonly<Record<string, string>> = {
+  xem_so_lieu: "sổ case QLL/HTKT (qll_tracking)",
+  xem_bao_cao_ca: "sổ case (qll_tracking) và tương tác ca (shift_interactions)",
+  xem_checkin: "lịch ca Bee và sổ check-in theo ca (checkin_logs, nếu đang trong ca)",
+  tra_cuu_case: "sổ case (qll_tracking) và tương tác CTV (shift_interactions)",
+  xem_ctv: "sổ tương tác CTV (shift_interactions)",
+  xem_cau_hinh: "cấu hình vận hành Bee (pending_batches)",
+  xem_cac_nhom: "danh sách nhóm Bee đã ghi nhận (pending_batches) và trạng thái thành viên bot qua Telegram",
+  xem_nhom: "nhật ký nhóm Bee đã quan sát (pending_batches)",
+  xem_han_muc: "sổ hạn mức AI của Bee (pending_batches)",
+};
+const READ_ONLY_TOOL_NAMES = new Set(Object.keys(READ_ONLY_TOOL_SOURCES));
+
+function readToolSource(name: string, deps: AiDeps): string {
+  if (name === "xem_bao_cao_ca") {
+    return deps.checkinSupabase
+      ? `${READ_ONLY_TOOL_SOURCES[name]}, check-in (checkin_logs)`
+      : `${READ_ONLY_TOOL_SOURCES[name]}, nhưng sổ check-in (checkin_logs) chưa được cấu hình`;
+  }
+  return READ_ONLY_TOOL_SOURCES[name] ?? "nguồn dữ liệu Bee";
+}
+
+function dataEvidenceFooter(
+  names: ReadonlySet<string>,
+  links: ReadonlySet<string>,
+  deps: AiDeps,
+  now: Date
+): string {
+  if (!dataEvidenceEnabled()) return "";
+  const sources = [...names]
+    .filter((name) => READ_ONLY_TOOL_NAMES.has(name))
+    .map((name) => readToolSource(name, deps));
+  return formatDataEvidence(sources, links, now);
+}
+
+function dataEvidenceEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return env.AI_DATA_EVIDENCE_ENABLED?.trim().toLowerCase() === "true";
+}
+
+function formatDataEvidence(
+  sources: readonly string[],
+  links: ReadonlySet<string>,
+  now: Date
+): string {
+  const uniqueSources = [...new Set(sources)];
+  if (uniqueSources.length === 0) return "";
+  const refs = [...links].slice(0, 6);
+  return [
+    `📌 Nguồn: ${uniqueSources.join("; ")}.`,
+    refs.length ? `Tin gốc: ${refs.join(" ")}` : "",
+    `🕒 Truy vấn lúc ${vnClock(now)} (giờ Việt Nam).`,
+  ].filter(Boolean).join("\n");
+}
+
+function toolResultUnavailable(result: string): boolean {
+  const folded = foldVi(result);
+  return /cong cu bi loi|chua lay duoc du lieu|chua lay duoc danh sach case|chua cau hinh du lieu check in|chua cau hinh check in/.test(folded);
+}
+
+function failedReadReply(name: string, deps: AiDeps, now: Date, result: string): string {
+  if (/chua cau hinh du lieu check in|chua cau hinh check in/.test(foldVi(result))) {
+    return `${result}\n🕒 Kiểm tra lúc ${vnClock(now)} (giờ Việt Nam).`;
+  }
+  return `Em chưa truy cập được ${readToolSource(name, deps)} nên chưa thể xác nhận số liệu. Anh thử lại sau giúp em nhé.\n🕒 Kiểm tra lúc ${vnClock(now)} (giờ Việt Nam).`;
+}
+
+function groundedReadAnswer(
+  results: readonly { name: string; result: string }[],
+  title: string,
+  footer: string
+): string {
+  const labels: Readonly<Record<string, string>> = {
+    xem_so_lieu: "Số liệu case hôm nay",
+    xem_bao_cao_ca: "Báo cáo ca",
+    xem_checkin: "Danh sách check-in",
+    tra_cuu_case: "Kết quả tra cứu case",
+    xem_ctv: "Thống kê CTV",
+    xem_cau_hinh: "Cấu hình vận hành",
+    xem_cac_nhom: "Danh sách nhóm",
+    xem_nhom: "Nội dung nhật ký nhóm",
+    xem_han_muc: "Hạn mức Bee",
+  };
+  const sections = results.map(({ name, result }) => `${labels[name] ?? "Dữ liệu"}:\n${result}`);
+  const body = `Dạ ${title}, em lấy kết quả trực tiếp từ dữ liệu hiện có:\n\n${sections.join("\n\n")}`;
+  const maxBodyLength = Math.max(500, 3450 - footer.length);
+  const boundedBody = body.length <= maxBodyLength ? body : `${body.slice(0, maxBodyLength - 22)}\n… (đã rút gọn)`;
+  return [boundedBody, footer].filter(Boolean).join("\n\n");
+}
 
 function vnClock(now: Date): string {
   const vn = new Date(now.getTime() + VN_OFFSET_MS);
@@ -2099,6 +2245,7 @@ async function runTool(
   }
 ): Promise<string> {
   const { deps, message, isPrivate, title, now } = ctx;
+  const evidenceMode = dataEvidenceEnabled();
   const clarification = validateAgentToolArguments(name, args);
   if (clarification) return `${CLARIFICATION_MARKER}${clarification}`;
   // Outbound group actions use a private preview. When the approval gate is
@@ -2113,15 +2260,15 @@ async function runTool(
   try {
     switch (name) {
       case "xem_so_lieu":
-        return await buildDayCaseStats(deps.supabase, now);
+        return await buildDayCaseStats(deps.supabase, now, { evidence: evidenceMode });
       case "xem_bao_cao_ca":
-        return stripHtml(await buildShiftReport(deps.supabase, deps.checkinSupabase, shiftMoment(now, args.ca)));
+        return stripHtml(await buildShiftReport(deps.supabase, deps.checkinSupabase, shiftMoment(now, args.ca), { strict: evidenceMode }));
       case "tra_cuu_case":
-        return await lookupCases(deps.supabase, String(args.tu_khoa ?? ""), true);
+        return await lookupCases(deps.supabase, String(args.tu_khoa ?? ""), true, { strict: evidenceMode });
       case "xem_ctv":
         return await ctvToday(deps.supabase, String(args.username ?? ""), now);
       case "xem_cau_hinh":
-        return `${await configSummary(deps.supabase, now)}\n${await leaveForwardSummary(deps.supabase, now)}`;
+        return `${await configSummary(deps.supabase, now, { strict: evidenceMode })}\n${await leaveForwardSummary(deps.supabase, now, { strict: evidenceMode })}`;
       case "gui_tin_nhom": {
         let replyUser = String(args.tra_loi_cho ?? "").trim().replace(/^@/, "").toLowerCase();
         if (replyUser === "admin") replyUser = `id:${message.from?.id ?? 0}`;
@@ -2142,16 +2289,16 @@ async function runTool(
         return `KẾT QUẢ THẬT (báo đúng như vậy): ${r}`;
       }
       case "xem_cac_nhom":
-        return await listGroups(deps.supabase, deps.ai, now.getTime());
+        return await listGroups(deps.supabase, deps.ai, now.getTime(), { strict: evidenceMode });
       case "xem_nhom":
         return isPrivate
-          ? await readGroup(deps.supabase, String(args.ten_nhom ?? ""), now.getTime())
-          : await readGroupInChat(deps.supabase, message.chat.id, message.from?.id, now.getTime());
+          ? await readGroup(deps.supabase, String(args.ten_nhom ?? ""), now.getTime(), { strict: evidenceMode })
+          : await readGroupInChat(deps.supabase, message.chat.id, message.from?.id, now.getTime(), { strict: evidenceMode });
       case "xem_han_muc":
-        return deps.ai ? await buildQuotaReport(deps.supabase, deps.ai, now) : "Bee AI đang tắt.";
+        return deps.ai ? await buildQuotaReport(deps.supabase, deps.ai, now, { strict: evidenceMode }) : "Bee AI đang tắt.";
       case "xem_checkin":
         return deps.checkinSupabase
-          ? await buildCheckinList(deps.checkinSupabase, now)
+          ? await buildCheckinList(deps.checkinSupabase, now, { strict: evidenceMode })
           : "Chưa cấu hình dữ liệu check-in.";
       case "gui_danh_sach": {
         const loai = String(args.loai ?? "");
@@ -2378,6 +2525,10 @@ export async function runAgent(
   let acted = false; // đã thực thi công cụ có tác dụng thật (gửi/ghi)
   let sentOk = false; // lượt này có công cụ GỬI nào báo thành công thật không
   const observedToolNames = new Set<string>();
+  const evidenceMode = dataEvidenceEnabled();
+  const readToolsUsed = new Set<string>();
+  const readSourceLinks = new Set<string>();
+  const readDataResults: { name: string; result: string }[] = [];
   let workflowTaskId: string | undefined;
   let workflowStepIndexes: number[] = [];
   let workflowToolIndex = 0;
@@ -2442,9 +2593,13 @@ export async function runAgent(
       await finishWorkflowTask();
       if (activeTaskLink && !/[?？]\s*$/.test(final)) await cancelResumableTask();
       if (final !== text) console.error(`[Bee AI] chặn câu nhận đã gửi sai: ${text.slice(0, 120)}`);
-      await sendHere(deps, message, isPrivate, final);
+      const evidence = dataEvidenceFooter(readToolsUsed, isPrivate ? readSourceLinks : new Set(), deps, now);
+      const answer = evidenceMode && isPrivate && !acted && readDataResults.length > 0
+        ? groundedReadAnswer(readDataResults, title, evidence)
+        : [final, evidence].filter(Boolean).join("\n\n");
+      await sendHere(deps, message, isPrivate, answer);
       await shadowAfterReply();
-      return final;
+      return answer;
     }
     const safeTaskBatch = isPrivate && !!message.from && taskStateEnabled(process.env) &&
       m.tool_calls.length > 0 && m.tool_calls.length <= 3 &&
@@ -2512,6 +2667,36 @@ export async function runAgent(
         // tham số hỏng -> chạy với {}
       }
       const result = await runTool(tc.function.name, args, ctx);
+      if (evidenceMode && READ_ONLY_TOOL_NAMES.has(tc.function.name)) {
+        readToolsUsed.add(tc.function.name);
+        readDataResults.push({ name: tc.function.name, result });
+        for (const match of result.matchAll(/https:\/\/t\.me\/c\/[\w-]+\/\d+/g)) {
+          readSourceLinks.add(match[0]);
+        }
+      }
+      if (evidenceMode && READ_ONLY_TOOL_NAMES.has(tc.function.name) && toolResultUnavailable(result)) {
+        workflowStepFailed = true;
+        if (workflowTaskId && safeTaskBatch && message.from) {
+          const stepIndex = workflowStepIndexes[workflowToolIndex];
+          if (stepIndex !== undefined) {
+            await finishTaskStep(
+              deps.supabase,
+              workflowTaskId,
+              message.from.id,
+              message.chat.id,
+              stepIndex,
+              "FAILED",
+              true,
+              now
+            );
+            workflowToolIndex++;
+          }
+          await finishWorkflowTask();
+        }
+        const failure = failedReadReply(tc.function.name, deps, now, result);
+        await sendHere(deps, message, isPrivate, failure);
+        return failure;
+      }
       if (result.startsWith(CLARIFICATION_MARKER)) {
         const clarification = result.slice(CLARIFICATION_MARKER.length);
         if (workflowTaskId && safeTaskBatch && message.from) {
@@ -2575,8 +2760,11 @@ export async function runAgent(
   await finishWorkflowTask();
   if (acted) {
     const text = `Dạ em làm xong rồi ạ ${title} 😊`;
-    await sendHere(deps, message, isPrivate, text);
-    return text;
+    const answer = [text, dataEvidenceFooter(readToolsUsed, readSourceLinks, deps, now)]
+      .filter(Boolean)
+      .join("\n\n");
+    await sendHere(deps, message, isPrivate, answer);
+    return answer;
   }
   return null;
 }
@@ -2602,7 +2790,8 @@ function caseLink(scopedId: number): { group: string; link: string } {
 export async function lookupCases(
   supabase: SupabaseClient,
   keyword: string,
-  withLinks: boolean
+  withLinks: boolean,
+  options: { strict?: boolean } = {}
 ): Promise<string> {
   const kw = keyword.replace(/[%,()*\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
   if (kw.length < 3) return "Từ khóa quá ngắn (cần ít nhất 3 ký tự).";
@@ -2626,20 +2815,22 @@ export async function lookupCases(
   // Ai đã tương tác (tim/reply) với các case này.
   const who = new Map<number, string[]>();
   try {
-    const { data: inter } = await supabase
+    const { data: inter, error: interactionError } = await supabase
       .from("shift_interactions")
       .select("message_id, ctv_username, kind")
       .in(
         "message_id",
         rows.map((r) => r.message_id)
       );
+    if (interactionError && options.strict) throw new Error(interactionError.message);
     for (const r of (inter as { message_id: number; ctv_username: string | null; kind: string | null }[] | null) ??
       []) {
       const list = who.get(r.message_id) ?? [];
       list.push(`${r.ctv_username ?? "?"} (${r.kind === "react" ? "tim" : "reply"})`);
       who.set(r.message_id, list);
     }
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     // không có thông tin người xử lý -> bỏ qua
   }
 
@@ -2689,11 +2880,15 @@ export async function ctvToday(supabase: SupabaseClient, username: string, now: 
 }
 
 // Cấu hình đang áp dụng: điều phối từng ca, SLA tắt cho ai, lịch tag, lệnh bot.
-export async function configSummary(supabase: SupabaseClient, now: Date): Promise<string> {
-  const cfg = await loadMonitorConfig(supabase);
+export async function configSummary(
+  supabase: SupabaseClient,
+  now: Date,
+  options: { strict?: boolean } = {}
+): Promise<string> {
+  const cfg = await loadMonitorConfig(supabase, options);
   const today = vnDay(now);
   const slaOff = cfg.slaExcludeDate === today ? cfg.slaExclude ?? [] : [];
-  const handoff = await describeHandoff(supabase, now);
+  const handoff = await describeHandoff(supabase, now, options);
   const commands = buildHelpText()
     .split("\n")
     .filter((l) => l.trim().startsWith("/") || l.includes("/"))
@@ -2784,20 +2979,26 @@ export interface GroqCallMeta {
   headers?: { get(k: string): string | null } | null;
 }
 
-async function readUsage(supabase: SupabaseClient, day: string): Promise<UsageRow> {
+async function readUsage(
+  supabase: SupabaseClient,
+  day: string,
+  options: { strict?: boolean } = {}
+): Promise<UsageRow> {
   const empty: UsageRow = { kind: "groq_usage", day, calls: 0, ok: 0, errors: 0, rate429: 0, tokIn: 0, tokOut: 0 };
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("pending_batches")
       .select("items")
       .eq("admin_id", USAGE_ROW_ID)
       .maybeSingle();
+    if (error && options.strict) throw new Error(error.message);
     const it = data?.items as Partial<UsageRow> | undefined;
     if (!it || it.kind !== "groq_usage") return empty;
     // Sang ngày mới: reset bộ đếm, giữ lại header gần nhất để còn tham khảo.
     if (it.day !== day) return { ...empty, model: it.model, lastAt: it.lastAt, remReq: it.remReq, limReq: it.limReq, remTok: it.remTok, limTok: it.limTok };
     return { ...empty, ...it } as UsageRow;
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     return empty;
   }
 }
@@ -2835,19 +3036,26 @@ function fmtNum(n: number | string | undefined): string {
 }
 
 // Câu trả lời hạn mức — TypeScript dựng, KHÔNG tốn lượt AI.
-export async function buildQuotaReport(supabase: SupabaseClient, ai: AiConfig, now: Date): Promise<string> {
+export async function buildQuotaReport(
+  supabase: SupabaseClient,
+  ai: AiConfig,
+  now: Date,
+  options: { strict?: boolean } = {}
+): Promise<string> {
   const day = vnDay(now);
-  const u = await readUsage(supabase, day);
+  const u = await readUsage(supabase, day, options);
   let beeCount = 0;
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("pending_batches")
       .select("items")
       .eq("admin_id", quotaRowId(day))
       .maybeSingle();
+    if (error && options.strict) throw new Error(error.message);
     const it = data?.items as { day?: string; count?: number } | undefined;
     if (it?.day === day && typeof it.count === "number") beeCount = it.count;
-  } catch {
+  } catch (error) {
+    if (options.strict) throw error;
     // bỏ qua
   }
   const tok = u.tokIn + u.tokOut;
@@ -2921,8 +3129,13 @@ function groupLogRowId(chatId: number): number {
   return chatId - GROUP_LOG_OFFSET;
 }
 
-async function readRow<T>(supabase: SupabaseClient, id: number): Promise<T | undefined> {
-  const { data } = await supabase.from("pending_batches").select("items").eq("admin_id", id).maybeSingle();
+async function readRow<T>(
+  supabase: SupabaseClient,
+  id: number,
+  options: { strict?: boolean } = {}
+): Promise<T | undefined> {
+  const { data, error } = await supabase.from("pending_batches").select("items").eq("admin_id", id).maybeSingle();
+  if (error && options.strict) throw new Error(error.message);
   return (data?.items as T | undefined) ?? undefined;
 }
 
@@ -2972,8 +3185,11 @@ export async function observeGroup(supabase: SupabaseClient, message: TelegramMe
   }
 }
 
-async function loadGroups(supabase: SupabaseClient): Promise<[number, GroupInfo][]> {
-  const reg = await readRow<{ kind?: string; groups?: Record<string, GroupInfo> }>(supabase, GROUPS_ROW_ID);
+async function loadGroups(
+  supabase: SupabaseClient,
+  options: { strict?: boolean } = {}
+): Promise<[number, GroupInfo][]> {
+  const reg = await readRow<{ kind?: string; groups?: Record<string, GroupInfo> }>(supabase, GROUPS_ROW_ID, options);
   const groups = reg?.kind === "groups" && reg.groups ? reg.groups : {};
   return Object.entries(groups)
     .map(([k, v]) => [Number(k), v] as [number, GroupInfo])
@@ -2999,8 +3215,13 @@ async function botStatusIn(ai: AiConfig | undefined, chatId: number): Promise<st
   }
 }
 
-export async function listGroups(supabase: SupabaseClient, ai: AiConfig | undefined, nowMs: number): Promise<string> {
-  const groups = await loadGroups(supabase);
+export async function listGroups(
+  supabase: SupabaseClient,
+  ai: AiConfig | undefined,
+  nowMs: number,
+  options: { strict?: boolean } = {}
+): Promise<string> {
+  const groups = await loadGroups(supabase, options);
   if (groups.length === 0) {
     return "Em chưa ghi nhận nhóm nào. Nhóm sẽ hiện ở đây sau khi có tin nhắn đầu tiên trong nhóm (kể từ bản cập nhật này).";
   }
@@ -3016,9 +3237,14 @@ export async function listGroups(supabase: SupabaseClient, ai: AiConfig | undefi
 }
 
 // Đọc tin gần đây của 1 nhóm theo tên (khớp gần đúng, bỏ dấu).
-export async function readGroup(supabase: SupabaseClient, name: string, nowMs: number): Promise<string> {
+export async function readGroup(
+  supabase: SupabaseClient,
+  name: string,
+  nowMs: number,
+  options: { strict?: boolean } = {}
+): Promise<string> {
   const q = foldVi(name);
-  const groups = await loadGroups(supabase);
+  const groups = await loadGroups(supabase, options);
   const hit =
     groups.find(([, g]) => foldVi(g.title) === q) ??
     groups.find(([, g]) => q !== "" && foldVi(g.title).includes(q)) ??
@@ -3028,7 +3254,7 @@ export async function readGroup(supabase: SupabaseClient, name: string, nowMs: n
     return `Không thấy nhóm nào tên giống "${name}". Các nhóm em biết: ${known}.`;
   }
   const [id, g] = hit;
-  return readGroupLog(supabase, id, g, nowMs);
+  return readGroupLog(supabase, id, g, nowMs, options);
 }
 
 // In a group chat, the caller may only read that chat's own group log. Resolve
@@ -3037,28 +3263,30 @@ async function readGroupInChat(
   supabase: SupabaseClient,
   chatId: number,
   actorId: number | undefined,
-  nowMs: number
+  nowMs: number,
+  options: { strict?: boolean } = {}
 ): Promise<string> {
-  const groups = await loadGroups(supabase);
+  const groups = await loadGroups(supabase, options);
   const hit = groups.find(([id]) => id === chatId);
   if (!hit) {
     auditMemory("read_group_memory", actorId, `group:${chatId}`, "denied");
     return "Chưa có ngữ cảnh nhóm này để tra cứu.";
   }
   auditMemory("read_group_memory", actorId, `group:${chatId}`, "allowed");
-  return readGroupLog(supabase, hit[0], hit[1], nowMs);
+  return readGroupLog(supabase, hit[0], hit[1], nowMs, options);
 }
 
 async function readGroupLog(
   supabase: SupabaseClient,
   id: number,
   g: GroupInfo,
-  nowMs: number
+  nowMs: number,
+  options: { strict?: boolean } = {}
 ): Promise<string> {
   if (TRACKED_GROUPS.has(id)) {
     return `"${g.title}" là nhóm theo dõi case. Dùng xem_so_lieu / gui_danh_sach / tra_cuu_case để xem.`;
   }
-  const log = await readRow<{ kind?: string; items?: GroupLogItem[] }>(supabase, groupLogRowId(id));
+  const log = await readRow<{ kind?: string; items?: GroupLogItem[] }>(supabase, groupLogRowId(id), options);
   const items = (log?.kind === "grouplog" && Array.isArray(log.items) ? log.items : []).filter(
     (x) => nowMs - x.t < GROUP_LOG_TTL_MS
   );
@@ -3276,7 +3504,7 @@ export async function applyLeaveForward(deps: AiDeps, ai: AiConfig, message: Tel
   try {
     if (message.chat.id !== QLL_CHAT_ID || message.from?.is_bot) return false;
     const text = message.text ?? message.caption ?? "";
-    if (extractMention(text, ai.botUsername).mentioned) return false; // tin ra lệnh cho Bee
+    if (extractMention(text, ai.botUsername).mentioned) return false;
     const form = isLeaveFormMessage(text);
     if (!form) return false;
 
@@ -3372,8 +3600,12 @@ async function recordReacted(supabase: SupabaseClient, messageId: number): Promi
 }
 
 // Số form xin nghỉ đã chuyển hôm nay (cho Bee trả lời admin).
-export async function leaveForwardSummary(supabase: SupabaseClient, now: Date): Promise<string> {
-  const cur = await readRow<{ kind?: string; day?: string; count?: number }>(supabase, LEAVE_ROW_ID);
+export async function leaveForwardSummary(
+  supabase: SupabaseClient,
+  now: Date,
+  options: { strict?: boolean } = {}
+): Promise<string> {
+  const cur = await readRow<{ kind?: string; day?: string; count?: number }>(supabase, LEAVE_ROW_ID, options);
   const n = cur?.kind === "leavefw" && cur.day === vnDay(now) ? cur.count ?? 0 : 0;
   return `Form QLL (đủ mẫu) đã tự chuyển sang nhóm Cộng đồng VH - BGD hôm nay: ${n}.`;
 }

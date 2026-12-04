@@ -96,7 +96,7 @@ describe("integration: api/webhook end-to-end", () => {
     const res = mockRes();
 
     await handler(
-      { body: sensitiveUpdate() } as unknown as VercelRequest,
+      { method: "POST", body: sensitiveUpdate() } as unknown as VercelRequest,
       res
     );
 
@@ -128,7 +128,7 @@ describe("integration: api/webhook end-to-end", () => {
     const res = mockRes();
 
     await handler(
-      { body: sensitiveUpdate() } as unknown as VercelRequest,
+      { method: "POST", body: sensitiveUpdate() } as unknown as VercelRequest,
       res
     );
 

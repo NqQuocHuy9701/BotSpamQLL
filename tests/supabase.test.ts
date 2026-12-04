@@ -3,13 +3,27 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   addUserManual,
   deletePendingBatch,
+  getClient,
   insertLog,
   listUsernames,
   loadPendingBatch,
   manualUserId,
   savePendingBatch,
+  upsertUser,
 } from "../lib/supabase.js";
 import type { LogRecord, MappedItem } from "../lib/types.js";
+
+describe("getClient", () => {
+  it("reuses a client for the same project and key", () => {
+    const url = "https://main.example.com";
+    const main = getClient(url, "main-key");
+    const checkin = getClient("https://checkin.example.com", "checkin-key");
+
+    expect(getClient(url, "main-key")).toBe(main);
+    expect(checkin).not.toBe(main);
+    expect(getClient(url, "new-main-key")).not.toBe(main);
+  });
+});
 
 const record: LogRecord = {
   created_at: "2023-11-14T22:13:20.000Z",
@@ -275,5 +289,27 @@ describe("addUserManual", () => {
     expect(
       await addUserManual(client, "SA_HaNH3", "Nguyễn Hải Hà 3", TARGET_CHAT_ID)
     ).toEqual({ ok: false, error: "upsert failed" });
+  });
+
+  it("preserves a manual QLL name when the same username posts in a group", async () => {
+    const limit = vi.fn(async () => ({
+      data: [{ telegram_id: manualUserId("YenVH77"), chat_title: "manual" }],
+      error: null,
+    }));
+    const update = vi.fn();
+    const upsert = vi.fn();
+    const client = {
+      from: () => ({ select: () => ({ ilike: () => ({ limit }) }), update, upsert }),
+    } as unknown as SupabaseClient;
+
+    expect(await upsertUser(client, {
+      telegram_id: 123,
+      username: "YenVH77",
+      full_name: "Võ Hải Yến",
+      chat_id: TARGET_CHAT_ID,
+      chat_title: "QLL Support",
+    })).toEqual({ ok: true });
+    expect(update).not.toHaveBeenCalled();
+    expect(upsert).not.toHaveBeenCalled();
   });
 });

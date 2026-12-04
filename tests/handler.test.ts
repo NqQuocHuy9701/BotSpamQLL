@@ -886,7 +886,7 @@ describe("handleUpdate — batch announcement (admin DM .xlsx -> /ok -> group)",
     expect(saved.admin_id).toBe(ADMIN_ID);
     // 2 dòng map được + 1 dòng CHƯA map (pending) đều được lưu (để /remap sau).
     // Dòng đã map kèm qll gốc; dòng chưa map có username="" và pending=true.
-    expect(saved.items).toEqual([
+    expect(saved.items).toMatchObject([
       {
         tenHS: "Vũ Xuân Kỳ (SID: 189064)",
         maLop: "KHTN.2026.0913",
@@ -894,6 +894,8 @@ describe("handleUpdate — batch announcement (admin DM .xlsx -> /ok -> group)",
         lichHoc: "T5 20:30-21:30",
         username: "SA_LanNT18",
         qll: "Nông Thị Lan 18",
+        sourceRowKey: expect.any(String),
+        mappingReviewRevision: expect.any(String),
       },
       {
         tenHS: "Đặng Mai Vy (SID: 213054)",
@@ -902,6 +904,7 @@ describe("handleUpdate — batch announcement (admin DM .xlsx -> /ok -> group)",
         lichHoc: "",
         username: "SAAnhPTH5",
         qll: "Phạm Thị Hải Anh 5",
+        sourceRowKey: expect.any(String),
       },
       {
         tenHS: "Ai Đó",
@@ -911,13 +914,18 @@ describe("handleUpdate — batch announcement (admin DM .xlsx -> /ok -> group)",
         username: "",
         pending: true,
         qll: "Trần Văn Khoa 9",
+        sourceRowKey: expect.any(String),
+        mappingReviewKey: expect.any(String),
       },
     ]);
 
-    // Exactly one message back to the admin (the summary); nothing to the group.
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage.mock.calls[0][0]).toBe(ADMIN_ID);
-    const summary = sendMessage.mock.calls[0][1] as string;
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+    expect(sendMessage).toHaveBeenNthCalledWith(1, ADMIN_ID, expect.any(String), undefined, undefined, [[{
+      text: "Chọn QLL · Trần Văn Khoa 9",
+      callback_data: `qr:${saved.items[2].mappingReviewKey}:p:0`,
+    }]]);
+    expect(sendMessage.mock.calls[1][0]).toBe(ADMIN_ID);
+    const summary = sendMessage.mock.calls[1][1] as string;
     expect(summary).toContain("Tổng số dòng: 3 — đã map: 2");
     expect(summary).toContain("⚠️ QLL chưa map (1):");
     expect(summary).toContain("- Trần Văn Khoa 9");
@@ -927,6 +935,28 @@ describe("handleUpdate — batch announcement (admin DM .xlsx -> /ok -> group)",
       (c) => c[0] === TARGET_GROUP
     );
     expect(postedToGroup).toBe(false);
+  });
+
+  it("/ok keeps the imported draft if enqueueing fails", async () => {
+    const { deps, sendMessage, sendQueueInsert, pendingDeleteEq } = makeDeps({
+      relayEnabled: false,
+      pendingItems: [{
+        tenHS: "Học sinh",
+        maLop: "KHTN.2026.0913",
+        ngayHoc: "15/10/2026",
+        lichHoc: "",
+        username: "SA_LanNT18",
+      }],
+    });
+    sendQueueInsert.mockRejectedValueOnce(new Error("database unavailable"));
+
+    await handleUpdate(textDm(ADMIN_ID, "/ok"), deps);
+
+    expect(pendingDeleteEq).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith(
+      ADMIN_ID, expect.stringContaining("Danh sách vẫn còn")
+    );
   });
 
   it("/ok enqueues one row per item, deletes pending, confirms, and posts NOTHING to the group", async () => {

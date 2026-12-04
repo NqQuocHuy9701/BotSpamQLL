@@ -61,6 +61,23 @@ describe("createTelegramClient.sendMessage", () => {
     expect(result).toEqual({ ok: true, messageId: 42 });
   });
 
+  it("sends an inline keyboard and acknowledges its callback", async () => {
+    const spy = vi.fn(async (_url: string, _init?: RequestInit) => ({
+      json: async () => ({ ok: true, result: { message_id: 1 } }),
+    }));
+    vi.stubGlobal("fetch", spy);
+    const client = createTelegramClient("token");
+    const keyboard = [[{ text: "Đúng người", callback_data: "qr:key:a" }]];
+    await client.sendMessage(1, "Duyệt mapping", undefined, undefined, keyboard);
+    await client.answerCallbackQuery?.("tap");
+
+    expect(JSON.parse(String(spy.mock.calls[0][1]?.body))).toMatchObject({
+      reply_markup: { inline_keyboard: keyboard },
+    });
+    expect(spy.mock.calls[1][0]).toMatch(/\/answerCallbackQuery$/);
+    expect(JSON.parse(String(spy.mock.calls[1][1]?.body))).toEqual({ callback_query_id: "tap" });
+  });
+
   it("classifies a 403 as forbidden", async () => {
     mockFetchOnce({ ok: false, error_code: 403, description: "Forbidden" });
     const client = createTelegramClient("token");

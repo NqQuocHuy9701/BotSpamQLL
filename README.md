@@ -86,11 +86,14 @@ https://<your-deployment>/api/webhook
 Point Telegram at your deployment so updates are pushed to the function:
 
 ```
-https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<your-deployment>/api/webhook
+https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<your-deployment>/api/webhook&allowed_updates=%5B%22message%22%2C%22message_reaction%22%2C%22callback_query%22%5D
 ```
 
 Open that URL in a browser (or via curl) once. Telegram should respond with
 `{"ok":true, ...}`.
+
+For an existing webhook with a restricted update list, include `callback_query`
+alongside `message` and `message_reaction` so the QLL review buttons work.
 
 ### 3. Disable group privacy mode (BotFather `/setprivacy` → Disable)
 

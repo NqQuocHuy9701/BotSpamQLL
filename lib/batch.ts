@@ -3,7 +3,9 @@
 // summary report. No Telegram/Supabase I/O lives here (that is the handler's
 // job), so every function is directly unit-testable.
 
+import { createHash } from "node:crypto";
 import * as XLSX from "xlsx";
+import type { QllMappingReview } from "./qllmap.js";
 import type { BatchRow, MappedItem } from "./types.js";
 
 // Default closing line used when the admin did not supply a custom one via the
@@ -31,7 +33,7 @@ function cellText(cell: unknown): string {
 // like "Tên " and to extra/unknown columns), and return one BatchRow per data
 // row. Rows whose QLL cell is blank are skipped (no name to map). lichHoc may
 // be "".
-export function parseSheet(buf: Buffer): BatchRow[] {
+export function parseSheet(buf: Buffer, trackDuplicates = false): BatchRow[] {
   const workbook = XLSX.read(buf, { type: "buffer" });
   const sheetName = workbook.SheetNames[0];
   if (!sheetName) {
@@ -85,13 +87,17 @@ export function parseSheet(buf: Buffer): BatchRow[] {
     if (qll === "") {
       continue; // no QLL name -> nothing to map
     }
-    rows.push({
+    const item: BatchRow = {
       tenHS: at(row, colTen),
       maLop: at(row, colMaLop),
       ngayHoc: at(row, colNgayHoc),
       qll,
       lichHoc: at(row, colLichHoc),
-    });
+    };
+    if (trackDuplicates) {
+      item.sourceRowKey = createHash("sha256").update(JSON.stringify(row)).digest("hex");
+    }
+    rows.push(item);
   }
   return rows;
 }
@@ -172,6 +178,18 @@ export function buildAnnouncement(item: MappedItem): string {
 // insertion-ordered Map, preserving the first-seen order of usernames AND the
 // first-seen order of students within each bucket. Used by /ok to combine all
 // students sharing one QLL into a single tagged announcement.
+export function deduplicateBatchRows(items: MappedItem[]): MappedItem[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const key = item.sourceRowKey ?? JSON.stringify([
+      item.tenHS, item.maLop, item.ngayHoc, item.lichHoc, item.qll ?? item.username,
+    ]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function groupByUsername(
   items: MappedItem[]
 ): Map<string, MappedItem[]> {
@@ -253,10 +271,18 @@ export function buildGroupedAnnouncement(
 // buildSummary(total, mapped, unmapped): the private report the admin sees
 // before confirming. Lists the mapped students ("Tên HS -> @username") and the
 // unmapped QLL names, and ends with the fixed confirmation instruction.
+export interface MappedSummaryRow {
+  tenHS: string;
+  username: string;
+  qll?: string;
+  review?: QllMappingReview;
+}
+
 export function buildSummary(
   total: number,
-  mapped: { tenHS: string; username: string }[],
-  unmapped: string[]
+  mapped: MappedSummaryRow[],
+  unmapped: string[],
+  mappedItems?: MappedItem[]
 ): string {
   // Gom tên QLL chưa map trùng + đếm số HS (giữ thứ tự xuất hiện lần đầu).
   const unmappedCounts = new Map<string, number>();
@@ -268,6 +294,30 @@ export function buildSummary(
   const lines: string[] = [];
   // Tóm tắt GỌN: chỉ con số tổng + đã map; KHÔNG liệt kê từng dòng đã map.
   lines.push(`Tổng số dòng: ${total} — đã map: ${mapped.length}`);
+  if (mappedItems) {
+    const ready = mappedItems.filter((item) => !item.pending && item.username);
+    const unique = deduplicateBatchRows(ready).length;
+    const duplicates = ready.length - unique;
+    if (duplicates > 0) {
+      lines.push(`♻️ Trùng toàn bộ cột: ${duplicates} dòng. /ok sẽ chỉ xếp ${unique} dòng học sinh vào hàng đợi.`);
+    }
+  }
+
+  const reviewCounts = new Map<string, number>();
+  for (const { qll, username, review } of mapped) {
+    if (!qll || !review) continue;
+    const percent = (review.score * 100).toFixed(2).replace(/\.?0+$/, "");
+    const method = review.method === "namecode" ? ", khớp mã lưu trong hệ thống" : "";
+    const line = `- ${qll} → @${username} (${percent}%${method})`;
+    reviewCounts.set(line, (reviewCounts.get(line) ?? 0) + 1);
+  }
+  if (reviewCounts.size > 0) {
+    lines.push("", "🔎 QLL đã map dưới 100% — kiểm tra trước khi gõ /ok:");
+    for (const [line, count] of reviewCounts) {
+      lines.push(`${line} — ${count} dòng`);
+    }
+    lines.push("");
+  }
 
   if (unmappedCounts.size === 0) {
     // Map hết: không cần in gì thêm, chỉ nhắc gửi.
@@ -282,7 +332,7 @@ export function buildSummary(
     lines.push(count > 1 ? `- ${name} (${count} HS)` : `- ${name}`);
   }
   lines.push("");
-  lines.push("👉 Thêm username rồi gõ /remap (khỏi gửi lại file):");
+  lines.push("👉 Bấm Chọn QLL để tìm tài khoản trong bảng. Nếu tài khoản chưa có, dùng:");
   for (const name of unmappedCounts.keys()) {
     lines.push(`/adduser <username> ${name}`);
   }

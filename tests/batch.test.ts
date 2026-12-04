@@ -4,6 +4,7 @@ import {
   buildAnnouncement,
   buildGroupedAnnouncement,
   buildSummary,
+  deduplicateBatchRows,
   groupByUsername,
   parseSheet,
   subjectHashtag,
@@ -19,6 +20,20 @@ function makeXlsx(aoa: unknown[][]): Buffer {
 }
 
 describe("parseSheet", () => {
+  it("deduplicates only when every source column matches, including extra columns", () => {
+    const first = ["HS A", "TOAN.2025.0001", "T2", "Nguyễn Hải Hà 3", "20:00", "note A"];
+    const rows = parseSheet(makeXlsx([
+      ["Tên", "Mã lớp", "Ngày học", "QLL", "Lịch học", "Ghi chú"],
+      first,
+      [...first],
+      [...first.slice(0, 5), "note B"],
+    ]), true).map((row) => ({ ...row, username: "HaNH3" }));
+
+    expect(deduplicateBatchRows(rows)).toEqual([rows[0], rows[2]]);
+    expect(buildSummary(rows.length, rows, [], rows)).toContain(
+      "Trùng toàn bộ cột: 1 dòng. /ok sẽ chỉ xếp 2 dòng học sinh vào hàng đợi."
+    );
+  });
   it("parses the verbatim fixture rows, preserving a blank Lịch học", () => {
     // Header has a trailing space on "Tên " and an extra trailing column.
     const buf = makeXlsx([
@@ -359,6 +374,23 @@ describe("buildGroupedAnnouncement", () => {
 });
 
 describe("buildSummary", () => {
+  it("reports approximate mappings once per QLL and preserves the confirmation prompt", () => {
+    const uyen = {
+      qll: "Nguyễn Khánh Uyên",
+      username: "SA_Uyennk86",
+      review: { method: "namecode" as const, score: 0.95 },
+    };
+    const summary = buildSummary(3, [
+      { tenHS: "A", ...uyen },
+      { tenHS: "B", ...uyen },
+      { tenHS: "C", qll: "Nguyễn Quốc Huy 5", username: "HuyNQ5" },
+    ], []);
+
+    expect(summary).toContain("Nguyễn Khánh Uyên → @SA_Uyennk86 (95%, khớp mã lưu trong hệ thống) — 2 dòng");
+    expect(summary.match(/@SA_Uyennk86/g)).toHaveLength(1);
+    expect(summary).not.toContain("@HuyNQ5");
+    expect(summary).toContain("Gõ /ok để gửi");
+  });
   it("gọn: chỉ số đã map + liệt kê QLL CHƯA map, KHÔNG liệt kê từng dòng đã map", () => {
     const summary = buildSummary(
       3,

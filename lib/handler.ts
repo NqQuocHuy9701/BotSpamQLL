@@ -1,17 +1,11 @@
 // Core orchestration: classify a Telegram update and run the relay flow.
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { loadConfig } from "./config.js";
-import {
-  buildGroupedAnnouncement,
-  buildSummary,
-  groupByUsername,
-  parseSheet,
-  downloadGoogleSheet,
-} from "./batch.js";
+import type { MappedSummaryRow } from "./batch.js";
 import { isSensitive } from "./detector.js";
 import { buildLogRecord, buildUserRecord, displayName } from "./mapping.js";
 import { mapQllByUser } from "./qllmap.js";
-import { maybeHandleAi, type AiConfig } from "./ai.js";
+import type { AiConfig } from "./ai.js";
 import { formatVnDateTime, parseOkCommand } from "./schedule.js";
 import {
   addUserManual,
@@ -161,6 +155,17 @@ export async function handleUpdate(
   update: TelegramUpdate,
   deps: Deps
 ): Promise<void> {
+  const callback = update.callback_query;
+  if (callback) {
+    const chat = callback.message?.chat;
+    if (callback.data?.startsWith("qr:") && chat?.type === "private" &&
+        callback.from?.id === chat.id && SPAMTEST_ADMIN_IDS.includes(chat.id)) {
+      await deps.telegram.answerCallbackQuery?.(callback.id);
+      const { handleBatchReview } = await import("./batch-review.js");
+      await handleBatchReview(callback, chat.id, SPAMTEST_TARGET_CHAT_ID, deps);
+    }
+    return;
+  }
   // 0. Bắt sự kiện người dùng thả icon (Reaction) trong nhóm QLL -> Xóa khỏi danh sách chờ SLA 5 phút
 // ==========================================
     // BƯỚC 0: XỬ LÝ SỰ KIỆN REACTION (THẢ TIM/ICON)
@@ -169,6 +174,8 @@ export async function handleUpdate(
 // 0. Bắt sự kiện người dùng thả icon (Reaction) -> Cập nhật handled = true
   if (update.message_reaction) {
     const reactionUpdate = update.message_reaction;
+    const reactChatId = reactionUpdate.chat?.id;
+    if (reactChatId !== SPAMTEST_TARGET_CHAT_ID && reactChatId !== HTKT_GROUP_ID) return;
     const targetMessageId = reactionUpdate.message_id;
     const newReaction = reactionUpdate.new_reaction;
 
@@ -182,11 +189,7 @@ export async function handleUpdate(
       // Khóa case: QLL giữ nguyên id; HTKT lưu id âm phái sinh (scopedCaseId).
       // Nếu dùng id thô thì reaction ở HTKT không khớp dòng nào (case vẫn "tồn")
       // và còn có thể trùng nhầm một case QLL cùng số id.
-      const reactChatForKey = reactionUpdate.chat?.id;
-      const caseKey =
-        typeof reactChatForKey === "number"
-          ? scopedCaseId(reactChatForKey, targetMessageId)
-          : targetMessageId;
+      const caseKey = scopedCaseId(reactChatId, targetMessageId);
       const { data, error } = await deps.supabase
         .from("qll_tracking")
         .update({ handled: true })
@@ -204,20 +207,12 @@ export async function handleUpdate(
       // được ảnh hưởng tới việc cập nhật handled đã chạy xong. Chỉ áp cho nhóm
       // QLL (nơi có case trong qll_tracking).
       try {
-        const reactChatId = reactionUpdate.chat?.id;
-        // Ghi React cho CẢ HAI nhóm theo dõi: QLL + HTKT. Dùng scopedCaseId để
-        // khớp đúng khóa case (HTKT lưu dưới id âm phái sinh).
-        if (
-          reactChatId === SPAMTEST_TARGET_CHAT_ID ||
-          reactChatId === HTKT_GROUP_ID
-        ) {
-          await recordCtvReaction(deps.supabase, {
-            chatId: reactChatId,
-            caseMessageId: scopedCaseId(reactChatId, targetMessageId),
-            reactorUsername: reactionUpdate.user?.username,
-            checkinClient: deps.checkinSupabase,
-          });
-        }
+        await recordCtvReaction(deps.supabase, {
+          chatId: reactChatId,
+          caseMessageId: caseKey,
+          reactorUsername: reactionUpdate.user?.username,
+          checkinClient: deps.checkinSupabase,
+        });
       } catch (e) {
         console.error("Lỗi ghi React (bỏ qua, không ảnh hưởng SLA):", e);
       }
@@ -279,8 +274,9 @@ const message = update.message;
       }
       // 9. Bee AI: admin nhắn riêng bằng câu thường (không phải lệnh /). Chỉ chạy
       // khi AI được bật; các tin trên không khớp lệnh nào mới tới đây.
-      if (deps.ai && (await maybeHandleAi(message, aiDeps, SPAMTEST_ADMIN_IDS))) {
-          return;
+      if (deps.ai) {
+        const { maybeHandleAi } = await import("./ai.js");
+        if (await maybeHandleAi(message, aiDeps, SPAMTEST_ADMIN_IDS)) return;
       }
       if (!deps.relayEnabled) return;
       if (message.text && message.text.startsWith("/start")) {
@@ -292,6 +288,7 @@ const message = update.message;
   // Bee AI trong nhóm: CHỈ khi tin tag @bot. Không chặn luồng phía dưới (tin tag
   // vẫn được tracking case như thường); lỗi AI đã được nuốt trong maybeHandleAi.
   if (deps.ai) {
+    const { maybeHandleAi } = await import("./ai.js");
     await maybeHandleAi(message, aiDeps, SPAMTEST_ADMIN_IDS);
   }
 
@@ -622,12 +619,19 @@ async function maybeHandleQllCommands(
     // one (so mapping-by-full-name works for the sheet's name); otherwise add a
     // fresh row. Either way there is never a duplicate row for a username.
     const existing = await findUserByUsername(deps.supabase, username);
-    await addUserManual(
+    const saved = await addUserManual(
       deps.supabase,
       username,
       fullName,
       SPAMTEST_TARGET_CHAT_ID
     );
+    if (!saved.ok) {
+      await deps.telegram.sendMessage(
+        message.chat.id,
+        "⚠️ Chưa lưu được mapping QLL. Bạn thử lại lệnh /adduser nhé."
+      );
+      return true;
+    }
     await deps.telegram.sendMessage(
       message.chat.id,
       existing.exists
@@ -660,24 +664,25 @@ async function maybeHandleQllCommands(
     }
 
     const { users: knownUsers } = await listKnownUsers(deps.supabase);
-    const mappedSummary: { tenHS: string; username: string }[] = [];
+    const mappedSummary: MappedSummaryRow[] = [];
     const stillUnmapped: string[] = [];
     const updated: MappedItem[] = allItems.map((it) => {
       if (!it.pending) return it; // dòng đã map giữ nguyên
       const match = mapQllByUser(it.qll ?? "", knownUsers);
       if (match.kind === "found") {
-        mappedSummary.push({ tenHS: it.tenHS, username: match.username });
-        return { ...it, username: match.username, pending: false };
+        mappedSummary.push({ tenHS: it.tenHS, qll: it.qll, username: match.username, review: match.review });
+        return { ...it, username: match.username, pending: false, mappingReviewKey: undefined };
       }
       stillUnmapped.push(it.qll ?? "");
       return it; // vẫn pending
     });
 
-    await savePendingBatch(deps.supabase, adminId, updated);
+    if (!(await saveBatchForReview(message.chat.id, adminId, updated, mappedSummary, stillUnmapped, deps))) return true;
     const mappedCount = allItems.filter((it) => !it.pending).length + mappedSummary.length;
+    const { buildSummary } = await import("./batch.js");
     await deps.telegram.sendMessage(
       message.chat.id,
-      buildSummary(allItems.length, mappedSummary, stillUnmapped) +
+      buildSummary(allItems.length, mappedSummary, stillUnmapped, updated) +
         `\n\n(Map lại: +${mappedSummary.length} dòng. Tổng đã map: ${mappedCount}/${allItems.length}.)`
     );
     return true;
@@ -731,6 +736,28 @@ async function maybeHandleQllCommands(
   return false;
 }
 
+async function saveBatchForReview(
+  chatId: number,
+  adminId: number,
+  items: MappedItem[],
+  mapped: MappedSummaryRow[],
+  unmapped: string[],
+  deps: Deps
+): Promise<boolean> {
+  const names = new Set(unmapped.filter(Boolean));
+  for (const row of mapped) if (row.qll && row.review) names.add(row.qll);
+  const reviews = names.size || items[0]?.mappingReviewRevision
+    ? await import("./batch-review.js") : undefined;
+  reviews?.markBatchReviews(items, names);
+  const saved = await savePendingBatch(deps.supabase, adminId, items);
+  if (!saved.ok) {
+    await deps.telegram.sendMessage(chatId, "Chưa lưu được danh sách. Bạn thử lại nhé.");
+  } else {
+    await reviews?.sendBatchReviewButtons(chatId, items, deps);
+  }
+  return saved.ok;
+}
+
 async function maybeHandleBatch(
   message: TelegramMessage,
   deps: Deps
@@ -780,6 +807,7 @@ async function maybeHandleBatch(
 
     let rows: BatchRow[];
     try {
+      const { parseSheet } = await import("./batch.js");
       rows = parseSheet(download.buffer);
     } catch {
       await deps.telegram.sendMessage(
@@ -816,6 +844,7 @@ async function maybeHandleBatch(
   // Import directly from the configured Google Sheet tab. This prepares the
   // same pending draft as an uploaded workbook; /ok is still required to send.
   if (text.toLowerCase() === BATCH_SHEET_COMMAND) {
+    const { buildSummary, downloadGoogleSheet, parseSheet } = await import("./batch.js");
     const download = await downloadGoogleSheet(BATCH_SHEET_ID, BATCH_SHEET_GID);
     if (!download.ok) {
       await deps.telegram.sendMessage(
@@ -827,7 +856,7 @@ async function maybeHandleBatch(
 
     let rows: BatchRow[];
     try {
-      rows = parseSheet(download.buffer);
+      rows = parseSheet(download.buffer, true);
     } catch {
       rows = [];
     }
@@ -841,7 +870,7 @@ async function maybeHandleBatch(
 
     const { users: knownUsers } = await listKnownUsers(deps.supabase);
     const items: MappedItem[] = [];
-    const mappedSummary: { tenHS: string; username: string }[] = [];
+    const mappedSummary: MappedSummaryRow[] = [];
     const unmapped: string[] = [];
     for (const row of rows) {
       const match = mapQllByUser(row.qll, knownUsers);
@@ -851,19 +880,20 @@ async function maybeHandleBatch(
         ngayHoc: row.ngayHoc,
         lichHoc: row.lichHoc,
         qll: row.qll,
+        sourceRowKey: row.sourceRowKey,
       };
       if (match.kind === "found") {
         items.push({ ...base, username: match.username });
-        mappedSummary.push({ tenHS: row.tenHS, username: match.username });
+        mappedSummary.push({ tenHS: row.tenHS, qll: row.qll, username: match.username, review: match.review });
       } else {
         items.push({ ...base, username: "", pending: true });
         unmapped.push(row.qll);
       }
     }
-    await savePendingBatch(deps.supabase, adminId, items);
+    if (!(await saveBatchForReview(message.chat.id, adminId, items, mappedSummary, unmapped, deps))) return true;
     await deps.telegram.sendMessage(
       message.chat.id,
-      buildSummary(rows.length, mappedSummary, unmapped)
+      buildSummary(rows.length, mappedSummary, unmapped, items)
     );
     return true;
   }
@@ -880,9 +910,10 @@ async function maybeHandleBatch(
       return true;
     }
 
+    const { buildSummary, parseSheet } = await import("./batch.js");
     let rows;
     try {
-      rows = parseSheet(download.buffer);
+      rows = parseSheet(download.buffer, true);
     } catch {
       await deps.telegram.sendMessage(
         message.chat.id,
@@ -898,7 +929,7 @@ async function maybeHandleBatch(
     const cauNhan = message.caption?.trim() ?? "";
 
     const items: MappedItem[] = [];
-    const mappedSummary: { tenHS: string; username: string }[] = [];
+    const mappedSummary: MappedSummaryRow[] = [];
     const unmapped: string[] = [];
 
     for (const row of rows) {
@@ -910,10 +941,11 @@ async function maybeHandleBatch(
         lichHoc: row.lichHoc,
         cauNhan: cauNhan === "" ? undefined : cauNhan,
         qll: row.qll, // lưu tên QLL gốc để /remap dùng lại
+        sourceRowKey: row.sourceRowKey,
       };
       if (match.kind === "found") {
         items.push({ ...base, username: match.username });
-        mappedSummary.push({ tenHS: row.tenHS, username: match.username });
+        mappedSummary.push({ tenHS: row.tenHS, qll: row.qll, username: match.username, review: match.review });
       } else {
         // Dòng CHƯA map: vẫn LƯU (pending) để /remap thử lại sau khi /adduser,
         // không cần gửi lại file.
@@ -922,10 +954,10 @@ async function maybeHandleBatch(
       }
     }
 
-    await savePendingBatch(deps.supabase, adminId, items);
+    if (!(await saveBatchForReview(message.chat.id, adminId, items, mappedSummary, unmapped, deps))) return true;
     await deps.telegram.sendMessage(
       message.chat.id,
-      buildSummary(rows.length, mappedSummary, unmapped)
+      buildSummary(rows.length, mappedSummary, unmapped, items)
     );
     return true;
   }
@@ -953,12 +985,12 @@ async function maybeHandleBatch(
     }
 
     // Chỉ gửi dòng ĐÃ map. Dòng còn pending (chưa map) -> bỏ qua, báo rõ.
-    const items = allItems.filter((it) => !it.pending && it.username);
+    const mapped = allItems.filter((it) => !it.pending && it.username);
     const stillPending = allItems.filter((it) => it.pending);
-    if (items.length === 0) {
+    if (mapped.length === 0) {
       await deps.telegram.sendMessage(
         message.chat.id,
-        `⚠️ Chưa có dòng nào map được (còn ${stillPending.length} dòng chưa map). Dùng /adduser rồi /remap trước khi /ok.`
+        `⚠️ Chưa có dòng nào map được (còn ${stillPending.length} dòng chưa map). Dùng nút Chọn QLL hoặc /remap trước khi /ok.`
       );
       return true;
     }
@@ -973,6 +1005,9 @@ async function maybeHandleBatch(
     // QLL with students in two subjects gets one message per subject (a QLL is
     // never tagged for two subjects in one message). The username is taken from
     // the bucket's items, not the composite key.
+    const { buildGroupedAnnouncement, groupByUsername, deduplicateBatchRows } = await import("./batch.js");
+    const items = deduplicateBatchRows(mapped);
+    const duplicates = mapped.length - items.length;
     const groups = groupByUsername(items);
     const rows = Array.from(groups.values()).map((students) => ({
       admin_id: adminId,
@@ -984,11 +1019,21 @@ async function maybeHandleBatch(
       ),
       send_after: sendAfter,
     }));
-    await enqueueMessages(deps.supabase, rows);
-    // Xóa phần đã gửi; GIỮ lại các dòng chưa map để còn /remap sau. Hết pending
+    const queued = await enqueueMessages(deps.supabase, rows);
+    if (!queued.ok) {
+      await deps.telegram.sendMessage(
+        message.chat.id,
+        "⚠️ Chưa đưa được danh sách vào hàng đợi. Danh sách vẫn còn, thử /ok lại sau nhé."
+      );
+      return true;
+    }
+    // Xóa phần đã đưa vào hàng đợi; giữ lại các dòng chưa map để /remap sau. Hết pending
     // thì xóa hẳn batch.
     if (stillPending.length > 0) {
-      await savePendingBatch(deps.supabase, adminId, stillPending);
+      const { markBatchReviews, sendBatchReviewButtons } = await import("./batch-review.js");
+      markBatchReviews(stillPending, new Set(stillPending.flatMap((row) => row.qll ? [row.qll] : [])));
+      const saved = await savePendingBatch(deps.supabase, adminId, stillPending);
+      if (saved.ok) await sendBatchReviewButtons(message.chat.id, stillPending, deps);
     } else {
       await deletePendingBatch(deps.supabase, adminId);
     }
@@ -1000,9 +1045,10 @@ async function maybeHandleBatch(
             parsed.sendAfterIso
           )} (giờ VN). Bot sẽ tự gửi khi tới giờ.`
         : `✅ Đã xếp ${msgCount} tin vào hàng đợi. Bot sẽ gửi rải ~15-20s/tin, sẽ báo lại khi xong.`;
+    if (duplicates > 0) confirmation += `\n♻️ Đã bỏ ${duplicates} dòng trùng toàn bộ cột.`;
     if (stillPending.length > 0) {
       const names = Array.from(new Set(stillPending.map((it) => it.qll ?? "").filter(Boolean)));
-      confirmation += `\n\n⚠️ Bỏ qua ${stillPending.length} dòng CHƯA map (${names.join(", ")}). Nếu cần gửi: /adduser rồi /remap, sau đó /ok lại cho phần này.`;
+      confirmation += `\n\n⚠️ Bỏ qua ${stillPending.length} dòng CHƯA map (${names.join(", ")}). Chọn QLL rồi gõ /ok lại để gửi phần này.`;
     }
     await deps.telegram.sendMessage(message.chat.id, confirmation);
     return true;

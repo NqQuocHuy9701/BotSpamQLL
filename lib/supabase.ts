@@ -9,8 +9,21 @@ import type {
   UserRecord,
 } from "./types.js";
 
+const clientsByUrl = new Map<string, { key: string; client: SupabaseClient }>();
+
 export function getClient(url: string, key: string): SupabaseClient {
-  return createClient(url, key);
+  const cached = clientsByUrl.get(url);
+  if (cached?.key === key) return cached.client;
+
+  const client = createClient(url, key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+  clientsByUrl.set(url, { key, client });
+  return client;
 }
 
 // Inserts exactly one row into bot_account_logs. Resolves { ok: false, error }
@@ -321,6 +334,23 @@ export async function releaseRow(
   }
 }
 
+// Deletes only rows confirmed delivered by the current cron run.
+export async function deleteDeliveredQueueRows(
+  client: SupabaseClient,
+  ids: string[]
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const { error } = await client
+      .from("send_queue")
+      .delete()
+      .eq("sent", true)
+      .in("id", ids);
+    return error ? { ok: false, error: error.message } : { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 // Deletes all UNSENT rows for one admin (sent=false), cancelling both a hẹn-giờ
 // schedule and an in-progress drip. Already-sent rows are untouched. Returns
 // the number of rows removed. Non-throwing.
@@ -435,10 +465,14 @@ export async function upsertUser(
     if (uname !== "") {
       const { data: existing, error: findErr } = await client
         .from("telegram_users_qll")
-        .select("telegram_id")
+        .select("telegram_id, chat_title")
         .ilike("username", uname)
         .limit(1);
       if (!findErr && Array.isArray(existing) && existing.length === 1) {
+        // Group activity must preserve an administrator's Excel mapping.
+        if (existing[0].chat_title === "manual" && record.chat_title !== "manual") {
+          return { ok: true };
+        }
         const { error: updErr } = await client
           .from("telegram_users_qll")
           .update({

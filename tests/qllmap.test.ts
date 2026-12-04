@@ -133,6 +133,52 @@ describe("mapQllByUser — full-name match takes priority over the core rule", (
     });
   });
 
+  it("maps Yến 7 to YenVH77 when it is the only close username", () => {
+    expect(mapQllByUser("Võ Hải Yến 7", [
+      { username: "YenVH77", full_name: "Võ Hải Yến" },
+      { username: "HuyNQ5", full_name: "Nguyễn Quốc Huy" },
+    ])).toMatchObject({ kind: "found", username: "YenVH77", review: { method: "similarity" } });
+  });
+
+  it("maps Uyên using the stored display namecode and numeric username suffix", () => {
+    expect(mapQllByUser("Nguyễn Khánh Uyên", [
+      { username: "SA_Uyennk86", full_name: "UyênNK" },
+    ])).toEqual({ kind: "found", username: "SA_Uyennk86", review: { method: "namecode", score: 0.95 } });
+  });
+
+  it("keeps the row pending when the stored namecode matches multiple accounts", () => {
+    expect(mapQllByUser("Nguyễn Khánh Uyên", [
+      { username: "SA_Uyennk86", full_name: "UyênNK" },
+      { username: "OP_Uyennk99", full_name: "Uyên NK" },
+    ])).toEqual({ kind: "ambiguous", candidates: ["SA_Uyennk86", "OP_Uyennk99"] });
+  });
+
+  it("does not lower the username threshold without a matching stored namecode", () => {
+    expect(mapQllByUser("Nguyễn Khánh Uyên", [
+      { username: "SA_Uyennk86", full_name: "Uyên" },
+    ])).toEqual({ kind: "notFound" });
+  });
+
+  it("prefers an exact username core over a close username", () => {
+    expect(mapQllByUser("Võ Hải Yến 7", [
+      { username: "YenVH77", full_name: "" },
+      { username: "YenVH7", full_name: "" },
+    ])).toEqual({ kind: "found", username: "YenVH7" });
+  });
+
+  it("keeps the row ambiguous if more than one username clears 95%", () => {
+    expect(mapQllByUser("Võ Hải Yến 7", [
+      { username: "YenVH77", full_name: "" },
+      { username: "YenVH78", full_name: "" },
+    ])).toEqual({ kind: "ambiguous", candidates: ["YenVH77", "YenVH78"] });
+  });
+
+  it("does not auto-map a username below the threshold", () => {
+    expect(mapQllByUser("Võ Hải Yến 7", [
+      { username: "YenVH8", full_name: "" },
+    ])).toEqual({ kind: "notFound" });
+  });
+
   it("matches the full name case- and diacritic-insensitively", () => {
     expect(mapQllByUser("nguyen khanh uyen", USERS)).toEqual({
       kind: "found",

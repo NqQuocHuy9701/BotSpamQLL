@@ -48,8 +48,10 @@ export function usernameToCore(username: string): string {
   return normalize(stripped);
 }
 
+export type QllMappingReview = { method: "namecode" | "similarity"; score: number };
+
 export type QllMatch =
-  | { kind: "found"; username: string }
+  | { kind: "found"; username: string; review?: QllMappingReview }
   | { kind: "ambiguous"; candidates: string[] }
   | { kind: "notFound" };
 
@@ -64,7 +66,8 @@ export interface KnownUser {
 // It FIRST tries an exact normalized full-name match (so a manually-added QLL
 // like "Nguyễn Khánh Uyên" -> @SA_Uyennk86 resolves even though the username
 // carries a trailing number the name does not). Only if no full-name matches
-// does it fall back to the derived-core rule (mapQll). This makes /adduser
+// does it fall back to the derived-core rule, a stored namecode, and then
+// username similarity. This makes /adduser
 // authoritative: whatever name you registered maps to its username verbatim.
 export function mapQllByUser(name: string, users: KnownUser[]): QllMatch {
   const wanted = normalize(name);
@@ -79,8 +82,72 @@ export function mapQllByUser(name: string, users: KnownUser[]): QllMatch {
       return { kind: "ambiguous", candidates: byName.map((u) => u.username) };
     }
   }
-  // No exact full-name hit -> fall back to the derived-core rule.
-  return mapQll(name, users.map((u) => u.username));
+  const usernames = users.map((u) => u.username);
+  const exact = mapQll(name, usernames);
+  if (exact.kind !== "notFound") return exact;
+
+  const target = nameToCore(name);
+  if (!target || !/[a-z]/.test(target)) return exact;
+
+  // A stored display name can be the QLL's namecode rather than a full name.
+  // Require the username to corroborate that code with only a numeric suffix.
+  const byNamecode = users.filter((user) => {
+    if (normalize(user.full_name) !== target) return false;
+    const core = usernameToCore(user.username);
+    return core.startsWith(target) && /^\d+$/.test(core.slice(target.length));
+  });
+  if (byNamecode.length === 1) {
+    const { username } = byNamecode[0];
+    return {
+      kind: "found",
+      username,
+      review: { method: "namecode", score: jaroWinkler(target, usernameToCore(username)) },
+    };
+  }
+  if (byNamecode.length > 1) {
+    return { kind: "ambiguous", candidates: byNamecode.map((user) => user.username) };
+  }
+
+  const candidates = usernames
+    .map((username) => ({ username, score: jaroWinkler(target, usernameToCore(username)) }))
+    .filter(({ score }) => score > 0.95);
+  if (candidates.length === 1) {
+    const { username, score } = candidates[0];
+    return { kind: "found", username, review: { method: "similarity", score } };
+  }
+  if (candidates.length > 1) {
+    return { kind: "ambiguous", candidates: candidates.map(({ username }) => username) };
+  }
+  return exact;
+}
+
+// Jaro–Winkler rewards shared prefixes, so a username with an extra digit
+// can clear the threshold even when its normalized edit distance is larger.
+function jaroWinkler(left: string, right: string): number {
+  const radius = Math.max(0, Math.floor(Math.max(left.length, right.length) / 2) - 1);
+  const used = Array<boolean>(right.length).fill(false);
+  const matchedLeft: string[] = [];
+  for (let i = 0; i < left.length; i++) {
+    for (let j = Math.max(0, i - radius); j < Math.min(right.length, i + radius + 1); j++) {
+      if (used[j] || left[i] !== right[j]) continue;
+      used[j] = true;
+      matchedLeft.push(left[i]);
+      break;
+    }
+  }
+  const matches = matchedLeft.length;
+  if (matches === 0) return 0;
+
+  const matchedRight = [...right].filter((_, i) => used[i]);
+  const transpositions = matchedLeft.filter((char, i) => char !== matchedRight[i]).length / 2;
+  const jaro = (matches / left.length + matches / right.length + (matches - transpositions) / matches) / 3;
+  if (jaro <= 0.7) return jaro;
+
+  let prefix = 0;
+  while (prefix < Math.min(4, left.length, right.length) && left[prefix] === right[prefix]) {
+    prefix++;
+  }
+  return jaro + prefix * 0.1 * (1 - jaro);
 }
 
 // mapQll(name, knownUsernames): compute the name's core and collect every known

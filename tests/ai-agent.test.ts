@@ -9,11 +9,22 @@ import {
   LEGACY_NOTES_ROW_ID,
   handlePendingPost,
   foldVi,
+  buildDayCaseStats,
 } from "../lib/ai.js";
 
 const ADMIN = 6532155675;
 const NOW = new Date("2026-11-06T03:00:00Z"); // 10:00 giờ VN
 const HISTORY_ROW = -9102;
+
+async function withDataEvidence<T>(run: () => Promise<T>): Promise<T> {
+  const previous = process.env.AI_DATA_EVIDENCE_ENABLED;
+  vi.stubEnv("AI_DATA_EVIDENCE_ENABLED", "true");
+  try {
+    return await run();
+  } finally {
+    vi.stubEnv("AI_DATA_EVIDENCE_ENABLED", previous);
+  }
+}
 
 // Supabase giả: lưu pending_batches theo admin_id, mọi truy vấn khác trả rỗng.
 function fakeDb(seed: Record<number, unknown> = {}, tableRows: Record<string, unknown[]> = {}) {
@@ -130,6 +141,23 @@ const turns = (key: string, n: number, t = NOW.getTime() - 60_000) => ({
 });
 
 describe("Nhóm A: TypeScript xử lý, KHÔNG gọi Groq", () => {
+  it("trả IN/OUT VHHS từ Supabase khi admin hỏi ai đã check-out", async () => {
+    const t = setup([]);
+    const query = {
+      select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(), gte: vi.fn().mockReturnThis(),
+      lte: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(),
+      then: (resolve: (value: unknown) => unknown) => resolve({ data: [
+        { username: "ctv", loai: "Check in", created_at: "2026-11-06T08:00:00+00:00" },
+        { username: "ctv", loai: "Check out", created_at: "2026-11-06T09:30:00+00:00" },
+      ], error: null }),
+    };
+    t.deps.checkinSupabase = { from: vi.fn(() => query) };
+
+    expect(await t.run("Có bao nhiêu CTV đã check-out?")).toBe(true);
+    expect(t.sent[0].text).toContain("@ctv · IN 08:00 → OUT 09:30");
+    expect(t.f).not.toHaveBeenCalled();
+  });
   it("yêu cầu nghiệp vụ khớp luật (ai đang trực)", async () => {
     const t = setup([]);
     expect(await t.run("ai đang trực")).toBe(true);
@@ -181,12 +209,65 @@ describe("Nhóm B: cần AI, đúng 1 lượt hội thoại", () => {
     expect(t.bodies[0].messages.length).toBe(2); // system + câu hiện tại
   });
   it("gọi công cụ rồi trả lời: 2 lần gọi, số liệu từ công cụ", async () => {
+    await withDataEvidence(async () => {
     const tool = { id: "c1", type: "function", function: { name: "xem_so_lieu", arguments: "{}" } };
-    const t = setup([say("", [tool]), say("QLL với HTKT đều sạch case rồi ạ")]);
+    const t = setup(
+      [say("", [tool]), say("QLL với HTKT đều sạch case rồi ạ")],
+      {},
+      { qll_tracking: [{ message_id: 12345, handled: false, content: "case lớp TOAN.2026.1234" }] }
+    );
     await t.run("tình hình 2 nhóm sao em");
     expect(t.f).toHaveBeenCalledTimes(2);
     expect(t.bodies[1].messages.some((m: any) => m.role === "tool")).toBe(true);
-    expect(t.sent.at(-1)!.text).toBe("QLL với HTKT đều sạch case rồi ạ");
+    expect(t.sent.at(-1)!.text).toContain("QLL: tổng 1, đã xử lý 0, còn tồn 1");
+    expect(t.sent.at(-1)!.text).toContain("https://t.me/c/2273179613/12345");
+    expect(t.sent.at(-1)!.text).toContain("Nguồn: sổ case QLL/HTKT (qll_tracking)");
+    expect(t.sent.at(-1)!.text).toContain("Truy vấn lúc 10:00 ngày 06/11 (giờ Việt Nam)");
+    expect(t.sent.at(-1)!.text).not.toContain("đều sạch case");
+    });
+  });
+
+  it("thêm link tin gốc cho từng case tồn trong số liệu đọc từ backend", async () => {
+    await withDataEvidence(async () => {
+    const { db } = fakeDb({}, {
+      qll_tracking: [{ message_id: 321, handled: false, content: "case QLL" },
+        { message_id: -(456 * 10 + 1), handled: false, content: "case TOAN.2026.1234" }],
+    });
+    const result = await buildDayCaseStats(db, NOW, { evidence: true });
+    expect(result).toContain("https://t.me/c/2273179613/321");
+    expect(result).toContain("https://t.me/c/2458492731/456");
+    });
+  });
+
+  it("fails closed when a read-only backend query fails instead of sending a model guess", async () => {
+    await withDataEvidence(async () => {
+    const tool = { id: "read-fail", type: "function", function: { name: "xem_so_lieu", arguments: "{}" } };
+    const t = setup([say("", [tool]), say("Có 99 case tồn ạ")]);
+    const originalFrom = t.deps.supabase.from;
+    t.deps.supabase.from = (table: string) => {
+      if (table === "qll_tracking") return { select: () => { throw new Error("database unavailable"); } };
+      return originalFrom(table);
+    };
+
+    await t.run("tình hình case hôm nay thế nào");
+
+    expect(t.f).toHaveBeenCalledTimes(1);
+    expect(t.sent.at(-1)!.text).toContain("chưa truy cập được sổ case QLL/HTKT");
+    expect(t.sent.at(-1)!.text).toContain("10:00 ngày 06/11");
+    expect(t.sent.at(-1)!.text).not.toContain("99 case");
+    });
+  });
+
+  it("keeps the current AI reply behavior when evidence mode is disabled", async () => {
+    const tool = { id: "legacy-read", type: "function", function: { name: "xem_so_lieu", arguments: "{}" } };
+    const t = setup([say("", [tool]), say("Theo em hôm nay ổn ạ")], {}, {
+      qll_tracking: [{ message_id: 12345, handled: false, content: "case lớp TOAN.2026.1234" }],
+    });
+    await t.run("tình hình 2 nhóm sao em");
+    const toolResult = t.bodies[1].messages.find((m: any) => m.role === "tool")?.content;
+    expect(toolResult).not.toContain("https://t.me/c/");
+    expect(t.sent.at(-1)!.text).toBe("Theo em hôm nay ổn ạ");
+    expect(t.sent.at(-1)!.text).not.toContain("Nguồn:");
   });
   it("carries a clarification and the user's short answer into the next turn", async () => {
     vi.stubEnv("AI_DIALOGUE_MODE_ENABLED", "true");
@@ -213,6 +294,7 @@ describe("Nhóm B: cần AI, đúng 1 lượt hội thoại", () => {
   it("resumes the same owned task after the admin supplies the missing lookup key", async () => {
     vi.stubEnv("AI_DIALOGUE_MODE_ENABLED", "true");
     vi.stubEnv("AI_TASK_STATE_ENABLED", "true");
+    vi.stubEnv("AI_DATA_EVIDENCE_ENABLED", "true");
     try {
       const missing = { id: "lookup-missing", type: "function", function: { name: "tra_cuu_case", arguments: "{}" } };
       const completed = { id: "lookup-complete", type: "function", function: { name: "tra_cuu_case", arguments: JSON.stringify({ tu_khoa: "HS203745" }) } };
@@ -227,7 +309,7 @@ describe("Nhóm B: cần AI, đúng 1 lượt hội thoại", () => {
       const finished = [...t.store.values()].find((value: any) => value?.taskId === waiting.taskId) as any;
       expect(finished.status).toBe("COMPLETED");
       expect(finished.stepStatuses).toEqual(["COMPLETED"]);
-      expect(t.sent.at(-1)?.text).toContain("chưa thấy case");
+      expect(t.sent.at(-1)?.text).toContain("Không tìm thấy case nào chứa \"HS203745\"");
       expect([...t.store.values()].some((value: any) => value?.kind === "agent_task_link" && value.taskId === "")).toBe(true);
     } finally {
       vi.unstubAllEnvs();
@@ -554,13 +636,18 @@ describe("Nhiều vấn đề hơn: công cụ chỉ đọc mới", () => {
     ["xem_ctv", { username: "@vh_minhlt" }, "vh_minhlt chưa có lượt"],
     ["xem_cau_hinh", {}, "Điều phối:"],
   ] as const) {
-    it(`${name}: chạy công cụ, gửi kết quả cho AI viết câu trả lời`, async () => {
+    it(`${name}: gửi kết quả backend trực tiếp kèm nguồn và thời điểm`, async () => {
+      await withDataEvidence(async () => {
       const t = setup([say("", [call(name, args)]), say("Xong ạ")]);
       await t.run("cho anh hỏi chút");
       expect(t.f).toHaveBeenCalledTimes(2);
       const toolMsg = t.bodies[1].messages.find((m: any) => m.role === "tool");
       expect(toolMsg.content).toContain(expectText);
-      expect(t.sent.at(-1)!.text).toBe("Xong ạ");
+      expect(t.sent.at(-1)!.text).toContain(expectText);
+      expect(t.sent.at(-1)!.text).toContain("Nguồn:");
+      expect(t.sent.at(-1)!.text).toContain("Truy vấn lúc 10:00 ngày 06/11");
+      expect(t.sent.at(-1)!.text).not.toBe("Xong ạ");
+      });
     });
   }
 
@@ -712,6 +799,7 @@ describe("Hỏi ca đã qua ('ca sáng nay có những ai làm') — lỗi 'Bee 
   });
 
   it("AI gọi công cụ liên tục: vòng cuối buộc trả lời (tool_choice none), không báo bận", async () => {
+    await withDataEvidence(async () => {
     const c = (id: string, name: string, args: object = {}) => ({
       id,
       type: "function",
@@ -722,12 +810,24 @@ describe("Hỏi ca đã qua ('ca sáng nay có những ai làm') — lỗi 'Bee 
       say("", [c("2", "xem_so_lieu")]),
       say("Ca sáng có minhlt và anhpd1 làm, QLL 20, HTKT 20 ạ"),
     ]);
+    const checkinQuery: any = {
+      select: () => checkinQuery,
+      eq: () => checkinQuery,
+      gte: () => checkinQuery,
+      lt: () => checkinQuery,
+      order: () => checkinQuery,
+      then: (resolve: (value: unknown) => unknown) => resolve({ data: [], error: null }),
+    };
+    t.deps.checkinSupabase = { from: () => checkinQuery };
     await t.run("Ca sáng nay có những ai làm thế em với số case 2 nhóm như thế nào");
     expect(t.f).toHaveBeenCalledTimes(3);
     expect(t.bodies[0].tool_choice).toBe("auto");
     expect(t.bodies[2].tool_choice).toBe("none");
-    expect(t.sent.at(-1)!.text).toBe("Ca sáng có minhlt và anhpd1 làm, QLL 20, HTKT 20 ạ");
+    expect(t.sent.at(-1)!.text).toContain("BÁO CÁO CA");
+    expect(t.sent.at(-1)!.text).toContain("SỐ LIỆU CASE HÔM NAY");
+    expect(t.sent.at(-1)!.text).toContain("Nguồn:");
     expect(t.sent.some((s) => /bận/.test(s.text))).toBe(false);
+    });
   });
 });
 

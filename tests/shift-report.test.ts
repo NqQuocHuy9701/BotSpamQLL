@@ -38,7 +38,9 @@ function makeSupabase(opts: {
   upsertSpy?: ReturnType<typeof vi.fn>;
   caseCount?: number; // số case QLL (id > 0) cho buildShiftReport
   caseRows?: { message_id: number; content: string }[]; // ghi đè toàn bộ dòng case
+  caseError?: { message: string };
   interactionRows?: InteractionRow[];
+  interactionError?: { message: string };
 }): SupabaseClient {
   const from = vi.fn((table: string) => {
     if (table === "pending_batches") {
@@ -67,7 +69,7 @@ function makeSupabase(opts: {
               data: opts.caseExists ? { message_id: 1 } : null,
               error: null,
             }),
-            gte: async () => ({ data: caseRows, error: null }),
+          gte: async () => ({ data: opts.caseError ? null : caseRows, error: opts.caseError ?? null }),
           }),
         }),
       };
@@ -79,8 +81,8 @@ function makeSupabase(opts: {
         select: () => ({
           eq: () => ({
             eq: async () => ({
-              data: opts.interactionRows ?? [],
-              error: null,
+              data: opts.interactionError ? null : opts.interactionRows ?? [],
+              error: opts.interactionError ?? null,
             }),
           }),
         }),
@@ -304,6 +306,27 @@ describe("buildShiftReport", () => {
     const report = await buildShiftReport(supabase, checkin, NOW_TOI);
     expect(report).toContain("CTV: 1");
     expect(report).toContain("Chưa có CTV nào React/Reply");
+  });
+
+  it("giữ report fail-soft cũ, strict mode báo lỗi nguồn thay vì tạo số 0 giả", async () => {
+    const supabase = makeSupabase({ caseError: { message: "database unavailable" } });
+    const checkin = makeCheckinClient([]);
+
+    const legacyReport = await buildShiftReport(supabase, checkin, NOW_TOI);
+    expect(legacyReport).toContain("Case: 0");
+    await expect(buildShiftReport(supabase, checkin, NOW_TOI, { strict: true })).rejects.toThrow(
+      "database unavailable"
+    );
+    await expect(buildShiftReport(supabase, undefined, NOW_TOI, { strict: true })).rejects.toThrow(
+      "check-in source is not configured"
+    );
+  });
+
+  it("strict mode cũng dừng khi nguồn tương tác ca lỗi", async () => {
+    const supabase = makeSupabase({ interactionError: { message: "interaction store unavailable" } });
+    await expect(
+      buildShiftReport(supabase, makeCheckinClient([]), NOW_TOI, { strict: true })
+    ).rejects.toThrow("interaction store unavailable");
   });
 });
 
